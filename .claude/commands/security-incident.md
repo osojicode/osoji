@@ -32,9 +32,11 @@ Prevent the vulnerable version from being installed anywhere.
 1. In `pyproject.toml`, add an upper-bound pin that excludes the compromised
    version range (e.g. `<1.82.7`). If the package is transitive only, add a
    constraint comment explaining why.
-2. Regenerate the lock file:
+2. Regenerate the lock files:
    ```bash
-   uv pip compile pyproject.toml --generate-hashes -o requirements.lock
+   uv pip compile pyproject.toml --generate-hashes --universal --python-version 3.11 -o requirements.lock
+   uv pip compile pyproject.toml --extra dev --generate-hashes --universal --python-version 3.11 -o requirements-dev.lock
+   uv pip compile requirements-tools.in --generate-hashes --universal --python-version 3.11 -o requirements-tools.lock
    ```
 3. Verify containment:
    ```bash
@@ -77,7 +79,7 @@ Once a patched version is available:
 3. Create a PR with all changes:
    ```bash
    git checkout -b security/<package>-<date>
-   git add pyproject.toml requirements.lock
+   git add pyproject.toml requirements.lock requirements-dev.lock requirements-tools.lock
    git commit -m "fix: pin <package> to exclude compromised versions"
    git push -u origin security/<package>-<date>
    gh pr create --title "Security: update <package> to exclude compromised versions" --body "..."

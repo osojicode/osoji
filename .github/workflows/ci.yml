@@ -42,37 +42,50 @@ jobs:
       # different versions of shared transitive deps (dev extras change
       # resolution), so combining them into one pip-audit env triggers a
       # dependency conflict before any auditing happens.
+      #
+      # Every step after the first runs even when an earlier one failed
+      # (`!cancelled()`), so one run reports every vulnerable lock and every
+      # stale lock. The job still fails if any step failed.
       - name: Audit runtime dependencies
         run: pip-audit -r requirements.lock
       - name: Audit dev dependencies
+        if: ${{ !cancelled() }}
         run: pip-audit -r requirements-dev.lock
       # Regenerate locks in place. `uv pip compile` uses the existing target
       # as a stability reference, so in-place regen is deterministic — any
       # change indicates the committed lock is out of sync with its source.
+      #
+      # `--python-version 3.11` matches `requires-python`. Without it,
+      # `--universal` resolves from the running interpreter upward, so a lock
+      # compiled here on 3.13 would omit pins that 3.11 and 3.12 need and
+      # `pip install --require-hashes` would fail on those versions.
       - name: Verify requirements.lock is fresh (runtime deps)
+        if: ${{ !cancelled() }}
         run: |
-          uv pip compile pyproject.toml --generate-hashes --universal -o requirements.lock --quiet
+          uv pip compile pyproject.toml --generate-hashes --universal --python-version 3.11 -o requirements.lock --quiet
           if ! git diff --quiet requirements.lock; then
             echo "::error::requirements.lock is out of sync with pyproject.toml"
-            echo "Run: uv pip compile pyproject.toml --generate-hashes --universal -o requirements.lock"
+            echo "Run: uv pip compile pyproject.toml --generate-hashes --universal --python-version 3.11 -o requirements.lock"
             git diff requirements.lock | head -50
             exit 1
           fi
       - name: Verify requirements-dev.lock is fresh (runtime + dev deps)
+        if: ${{ !cancelled() }}
         run: |
-          uv pip compile pyproject.toml --extra dev --generate-hashes --universal -o requirements-dev.lock --quiet
+          uv pip compile pyproject.toml --extra dev --generate-hashes --universal --python-version 3.11 -o requirements-dev.lock --quiet
           if ! git diff --quiet requirements-dev.lock; then
             echo "::error::requirements-dev.lock is out of sync with pyproject.toml"
-            echo "Run: uv pip compile pyproject.toml --extra dev --generate-hashes --universal -o requirements-dev.lock"
+            echo "Run: uv pip compile pyproject.toml --extra dev --generate-hashes --universal --python-version 3.11 -o requirements-dev.lock"
             git diff requirements-dev.lock | head -50
             exit 1
           fi
       - name: Verify requirements-tools.lock is fresh (CI tooling)
+        if: ${{ !cancelled() }}
         run: |
-          uv pip compile requirements-tools.in --generate-hashes --universal -o requirements-tools.lock --quiet
+          uv pip compile requirements-tools.in --generate-hashes --universal --python-version 3.11 -o requirements-tools.lock --quiet
           if ! git diff --quiet requirements-tools.lock; then
             echo "::error::requirements-tools.lock is out of sync with requirements-tools.in"
-            echo "Run: uv pip compile requirements-tools.in --generate-hashes --universal -o requirements-tools.lock"
+            echo "Run: uv pip compile requirements-tools.in --generate-hashes --universal --python-version 3.11 -o requirements-tools.lock"
             git diff requirements-tools.lock | head -50
             exit 1
           fi

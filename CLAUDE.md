@@ -33,18 +33,24 @@ workflow.
 When updating project dependencies:
 1. Edit `pyproject.toml`
 2. Regenerate both project lock files:
-   - `uv pip compile pyproject.toml --generate-hashes --universal -o requirements.lock`
-   - `uv pip compile pyproject.toml --extra dev --generate-hashes --universal -o requirements-dev.lock`
+   - `uv pip compile pyproject.toml --generate-hashes --universal --python-version 3.11 -o requirements.lock`
+   - `uv pip compile pyproject.toml --extra dev --generate-hashes --universal --python-version 3.11 -o requirements-dev.lock`
 3. Commit all three files in the same PR
 
 When updating CI tooling (pip-audit, uv, build):
 1. Edit `requirements-tools.in`
-2. Regenerate: `uv pip compile requirements-tools.in --generate-hashes --universal -o requirements-tools.lock`
+2. Regenerate: `uv pip compile requirements-tools.in --generate-hashes --universal --python-version 3.11 -o requirements-tools.lock`
 3. Commit both files in the same PR
 
 CI installs from all three lock files with `--require-hashes` and runs a
 freshness gate that fails if any committed lock is out of sync with its
 source. Skipping the regenerate step blocks the PR.
+
+The gate regenerates with the `uv` version pinned in `requirements-tools.lock`,
+so regenerate with that version or the gate may report a diff.
+`--python-version 3.11` matches `requires-python`: without it `--universal`
+resolves from the running interpreter upward, and the lock would differ
+between machines and omit pins that older supported Pythons need.
 
 See `SUPPLY-CHAIN-SECURITY.md` for the full governance model and threat model.
 

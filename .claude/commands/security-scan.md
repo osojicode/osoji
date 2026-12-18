@@ -82,9 +82,11 @@ If `$ARGUMENTS` contains `--fix`:
 1. For each finding with an available fix:
    - Update the version constraint in `pyproject.toml`
    - Or add an upper-bound exclusion if no safe upgrade exists
-2. Regenerate the lock file:
+2. Regenerate the lock files:
    ```bash
-   uv pip compile pyproject.toml --generate-hashes -o requirements.lock
+   uv pip compile pyproject.toml --generate-hashes --universal --python-version 3.11 -o requirements.lock
+   uv pip compile pyproject.toml --extra dev --generate-hashes --universal --python-version 3.11 -o requirements-dev.lock
+   uv pip compile requirements-tools.in --generate-hashes --universal --python-version 3.11 -o requirements-tools.lock
    ```
 3. Re-run pip-audit to confirm all findings are resolved.
 4. Run tests:
@@ -94,7 +96,7 @@ If `$ARGUMENTS` contains `--fix`:
 5. Create a PR:
    ```bash
    git checkout -b security/dep-update-<date>
-   git add pyproject.toml requirements.lock
+   git add pyproject.toml requirements.lock requirements-dev.lock requirements-tools.lock
    git commit -m "fix: update dependencies to resolve security advisories"
    git push -u origin security/dep-update-<date>
    gh pr create --title "Security: resolve dependency advisories" --body "..."

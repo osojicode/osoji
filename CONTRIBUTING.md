@@ -88,8 +88,14 @@ no human code reviewer; the CI pipeline is the merge gate.
 3. Add tests for new functionality.
 4. Run `pytest` and make sure tests pass.
 5. If prompts were changed, include passing `pytest -m prompt_regression` results.
-6. If dependencies were changed, regenerate the lock file:
-   `uv pip compile pyproject.toml --generate-hashes -o requirements.lock`
+6. If dependencies were changed, regenerate both project lock files with the
+   `uv` version pinned in `requirements-tools.in`:
+   - `uv pip compile pyproject.toml --generate-hashes --universal --python-version 3.11 -o requirements.lock`
+   - `uv pip compile pyproject.toml --extra dev --generate-hashes --universal --python-version 3.11 -o requirements-dev.lock`
+
+   If you changed `requirements-tools.in`, also run
+   `uv pip compile requirements-tools.in --generate-hashes --universal --python-version 3.11 -o requirements-tools.lock`.
+   CI fails when a committed lock differs from what these commands produce.
 7. Submit a pull request. CI will run automatically.
 
 ## Reporting bugs
