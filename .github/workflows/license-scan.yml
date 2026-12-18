@@ -5,10 +5,12 @@ name: License Scan
 #
 # Two jobs do different work:
 #
-# - `scan` installs each committed lock file and reads the license every
-#   installed package declares. It covers the whole dependency set, direct
-#   and transitive, on every run, and it is the check that enforces the
-#   policy.
+# - `license-scan` checks the license every installed package declares,
+#   using what the `collect` jobs gather by installing each committed lock
+#   file. It covers the whole dependency set, direct and transitive, on
+#   every run, and it is the check that enforces the policy: it is a
+#   required status check on `main`, so a pull request cannot merge while it
+#   fails.
 # - `dependency-review` runs GitHub's dependency review action on pull
 #   requests. It compares only what a pull request changes, and only what
 #   GitHub's dependency graph can see (the direct entries in pyproject.toml,
@@ -119,8 +121,8 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  scan:
-    name: scan
+  license-scan:
+    name: license-scan
     needs: collect
     # Always run, and fail explicitly when collection failed or was
     # cancelled. A job skipped because a job it needs did not succeed is

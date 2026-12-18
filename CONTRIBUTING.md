@@ -98,8 +98,9 @@ no human code reviewer; the CI pipeline is the merge gate.
    CI fails when a committed lock differs from what these commands produce.
 7. If you added or upgraded a dependency, the `License Scan` workflow checks
    its license, and the licenses of everything it pulls in, against the allow
-   list in `.github/license-policy.toml`. If the scan fails, the run summary
-   names the package and the reason. Do not add a license to the allow list
+   list in `.github/license-policy.toml`. Its `license-scan` check is required:
+   a pull request cannot merge while it fails. If the scan fails, the run
+   summary names the package and the reason. Do not add a license to the allow list
    without the project owner's agreement.
 8. Submit a pull request. CI will run automatically.
 
