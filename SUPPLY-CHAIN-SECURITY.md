@@ -53,14 +53,14 @@ Three lock files enforce hash-pinned reproducibility across the CI lifecycle:
 |-----------|--------|---------|----------|
 | `requirements.lock` | `pyproject.toml` (runtime deps) | Downstream reproducers; referenced for parity | Yes |
 | `requirements-dev.lock` | `pyproject.toml` (runtime + dev extras) | CI test jobs (3.11/3.12/3.13) | Yes |
-| `requirements-tools.lock` | `requirements-tools.in` (CI tooling: pip-audit, uv, build) | CI audit and publish jobs | Not audited — these tools have legitimate PyPI metadata but are not part of our supply chain, so we pin for integrity without auditing for CVEs |
+| `requirements-tools.lock` | `requirements-tools.in` (CI tooling: pip-audit, uv, build) | CI audit and publish jobs, scheduled security scan | Not audited — these tools have legitimate PyPI metadata but are not part of our supply chain, so we pin for integrity without auditing for CVEs |
 
 | Control | Purpose | Enforcement |
 |---------|---------|-------------|
 | SHA-256-hashed lock files | Reproducible, tamper-evident installs | CI installs every lock with `pip install --require-hashes`; registry tampering fails the install |
 | Lock freshness gate | Prevents drift between source (`pyproject.toml` or `requirements-tools.in`) and committed lock | Required status check: re-runs `uv pip compile` in place and fails if `git diff` shows any change |
-| pip-audit in CI | Catches known-vulnerable dependencies in what we ship and what CI executes | Required status check: two separate runs, `pip-audit -r requirements.lock` and `pip-audit -r requirements-dev.lock` (the locks pin different versions of shared transitive deps, so one combined env would conflict) — no suppression flags, real vulns fail CI |
-| Weekly scheduled pip-audit | Background monitoring between commits | Creates GitHub issue if vulnerabilities found |
+| pip-audit in CI | Catches known-vulnerable dependencies in what we ship and what CI executes | Required status check: two separate runs, `pip-audit -r requirements.lock` and `pip-audit -r requirements-dev.lock` (the locks pin different versions of shared transitive deps, so one combined env would conflict); the second runs even when the first fails, so one run reports both — no suppression flags, real vulns fail CI |
+| Daily scheduled pip-audit | Background monitoring between commits: audits the committed `requirements.lock` and `requirements-dev.lock`, the same files the CI check gates on, then a fresh resolution of the runtime ranges in `pyproject.toml` | Creates GitHub issue if vulnerabilities found |
 | Dependabot (pip + github-actions) | Automated update PRs for security patches | Weekly, creates PRs automatically |
 
 ### Build and publish integrity
@@ -142,7 +142,7 @@ If you discover a vulnerability in osoji's dependencies or code:
 - **Maintainers:** Run `/security-incident <package>` in Claude Code for a
   structured incident response workflow covering triage, containment,
   investigation, remediation, communication, and post-mortem.
-- **Automated detection:** The weekly security scan workflow creates GitHub
+- **Automated detection:** The daily security scan workflow creates GitHub
   issues when pip-audit finds vulnerabilities. Run `/security-scan` for an
   on-demand local check.
 
@@ -190,7 +190,7 @@ These controls make compromise **costly and visible**, not impossible.
 
 Security posture is monitored through:
 - **OpenSSF Scorecard** — weekly third-party assessment (badge on README)
-- **Scheduled pip-audit** — weekly background scan, auto-creates issues
+- **Scheduled pip-audit** — daily background scan of the committed lock files and a fresh resolution, auto-creates issues
 - **Dependabot** — weekly dependency update PRs
 - **Instruction-file flagging** — CI labels PRs that touch control-plane files (CLAUDE.md, `.claude/`, workflows) for elevated scrutiny
 - **Pre-commit safety checks** — blocks secrets and personal paths at commit time
