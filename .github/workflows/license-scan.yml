@@ -1,0 +1,167 @@
+name: License Scan
+
+# Checks the license of every dependency against the allow list in
+# .github/license-policy.toml.
+#
+# Two jobs do different work:
+#
+# - `scan` installs each committed lock file and reads the license every
+#   installed package declares. It covers the whole dependency set, direct
+#   and transitive, on every run, and it is the check that enforces the
+#   policy.
+# - `dependency-review` runs GitHub's dependency review action on pull
+#   requests. It compares only what a pull request changes, and only what
+#   GitHub's dependency graph can see (the direct entries in pyproject.toml,
+#   requirements-tools.in, the TypeScript plugin's package.json and the
+#   actions used by workflows). It does not fail when GitHub has no license
+#   on record for a package, so it is a second opinion, not the gate.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Weekly. Two scopes are not locked (the optional extras and the npm
+    # packages behind the TypeScript plugin), so what they resolve to can
+    # change without a commit here.
+    - cron: "0 7 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  collect:
+    name: collect (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The lock files are universal: some pins install only on Windows.
+        # Linux and Windows together install every pin; the report job fails
+        # if any pin was installed on neither.
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      # The oldest supported Python, so pins that apply only to older
+      # versions are installed too.
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.11"
+      # Each scope gets its own virtual environment, so a package is counted
+      # in a scope only if that scope's lock installs it. The collector runs
+      # with the environment's own interpreter and uses the standard library
+      # only: nothing but the packages under scan is installed.
+      - name: Collect license metadata from each lock file
+        run: |
+          set -euo pipefail
+          venv() {
+            python -m venv ".scan/$1"
+            if [ -x ".scan/$1/bin/python" ]; then
+              echo ".scan/$1/bin/python"
+            else
+              echo ".scan/$1/Scripts/python"
+            fi
+          }
+          scan_lock() {  # scan_lock <scope> <lock file> <title>
+            local py
+            py="$(venv "$1")"
+            "$py" -m pip install --quiet --disable-pip-version-check --require-hashes -r "$2"
+            "$py" scripts/license_scan.py collect --scope "$1" --title "$3" --lock "$2" \
+              --out ".scan/out/$1-${RUNNER_OS}.json"
+          }
+          scan_lock runtime requirements.lock "Runtime: what users install (requirements.lock)"
+          scan_lock dev requirements-dev.lock "Development and test (requirements-dev.lock)"
+          scan_lock tools requirements-tools.lock "CI tooling (requirements-tools.lock)"
+
+          # Optional extras (`pip install osojicode[safety]`) are in no lock
+          # file. Install them on top of the runtime lock, wheels only so no
+          # package build script runs, and report what they add.
+          py="$(venv extras)"
+          "$py" -m pip install --quiet --disable-pip-version-check --require-hashes -r requirements.lock
+          "$py" scripts/license_scan.py extras --skip dev > .scan/extras.txt
+          "$py" -m pip install --quiet --disable-pip-version-check --only-binary=:all: -r .scan/extras.txt
+          "$py" scripts/license_scan.py collect --scope extras \
+            --title "Optional extras: safety, all (not locked)" \
+            --exclude-lock requirements.lock --out ".scan/out/extras-${RUNNER_OS}.json"
+      # The TypeScript plugin asks users to run `npm install` in its runner
+      # directory; no lock file is committed, so resolve it the way a user
+      # would. --ignore-scripts: nothing from the packages is executed.
+      - name: Collect license metadata from the TypeScript plugin's npm packages
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          mkdir -p .scan/npm
+          cp src/osoji/plugins/ts_runner/package.json .scan/npm/
+          (cd .scan/npm && npm install --ignore-scripts --no-audit --no-fund)
+          python scripts/license_scan.py collect-npm --scope npm \
+            --title "TypeScript plugin: npm packages (not locked)" \
+            --root .scan/npm --out ".scan/out/npm-${RUNNER_OS}.json"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: license-collect-${{ matrix.os }}
+          path: .scan/out/
+          if-no-files-found: error
+          retention-days: 7
+
+  scan:
+    name: scan
+    needs: collect
+    # Always run and fail explicitly when collection failed. A job skipped
+    # because a job it needs failed is reported as "skipped", which a required
+    # status check treats as passing.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Stop if collection failed
+        if: needs.collect.result != 'success'
+        run: |
+          echo "::error::License metadata collection did not succeed; nothing was checked."
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: license-collect-*
+          path: .scan/in
+      # Fails on a license that is not on the allow list, on a package whose
+      # license cannot be determined, on a lock pin that no platform
+      # installed, and on a scope that produced no results. The report is
+      # written to the run summary either way.
+      - name: Check every package against the license policy
+        run: |
+          mkdir -p license-report
+          python scripts/license_scan.py report \
+            --policy .github/license-policy.toml --inputs .scan/in \
+            --require-scope runtime --require-scope extras --require-scope npm \
+            --require-scope dev --require-scope tools \
+            --markdown license-report/license-report.md \
+            --json license-report/license-report.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        if: ${{ !cancelled() }}
+        with:
+          name: license-report
+          path: license-report/
+          retention-days: 90
+
+  dependency-review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.11"
+      # One allow list for both jobs: read it from the policy file.
+      - id: policy
+        run: echo "allow=$(python scripts/license_scan.py allow-list --policy .github/license-policy.toml)" >> "$GITHUB_OUTPUT"
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec  # v5.0.1
+        with:
+          allow-licenses: ${{ steps.policy.outputs.allow }}
+          comment-summary-in-pr: never

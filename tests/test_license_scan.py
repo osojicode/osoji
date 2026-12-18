@@ -1,0 +1,407 @@
+"""Tests for scripts/license_scan.py: the dependency license gate."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+import license_scan as ls  # noqa: E402
+
+POLICY = ls.Policy(
+    allow=["MIT", "Apache-2.0", "BSD-3-Clause", "MPL-2.0"],
+    overrides={
+        "Vague_Pkg": {
+            "declared": "BSD License",
+            "license": "BSD-3-Clause",
+            "reason": "read the license file",
+        }
+    },
+    notes={"noted": "bundles a thing"},
+)
+
+
+def pkg(name: str = "demo", version: str = "1.0", **fields) -> dict:
+    base = {
+        "name": name,
+        "version": version,
+        "license_expression": None,
+        "license": None,
+        "classifiers": [],
+        "license_files": ["LICENSE"],
+        "binaries": [],
+        "vendored_libraries": [],
+    }
+    base.update(fields)
+    return base
+
+
+# --- lock files -----------------------------------------------------------
+
+
+def test_parse_lock_reads_pins_markers_and_normalises_names():
+    text = (
+        "# comment\n"
+        "Typing_Extensions==4.16.0 ; python_full_version < '3.13' \\\n"
+        "    --hash=sha256:abc\n"
+        "colorama==0.4.6 ; sys_platform == 'win32' \\\n"
+        "    --hash=sha256:def\n"
+        "click==8.4.2 \\\n"
+        "    # via osojicode\n"
+    )
+    assert ls.parse_lock(text) == {
+        "typing-extensions": "4.16.0",
+        "colorama": "0.4.6",
+        "click": "8.4.2",
+    }
+
+
+# --- SPDX expressions -----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "expression, allowed",
+    [
+        ("MIT", True),
+        ("mit", True),
+        ("GPL-3.0-only", False),
+        ("MIT OR GPL-3.0-only", True),
+        ("MIT AND GPL-3.0-only", False),
+        ("MPL-2.0 AND MIT", True),
+        ("(MIT OR GPL-2.0-only) AND Apache-2.0", True),
+        ("(MIT AND GPL-2.0-only) OR LGPL-3.0-only", False),
+        ("GPL-3.0-or-later WITH GCC-exception-3.1", False),
+        ("Apache-2.0+", True),
+    ],
+)
+def test_is_allowed(expression, allowed):
+    assert ls.is_allowed(ls.parse_expression(expression), POLICY.allow) is allowed
+
+
+@pytest.mark.parametrize("bad", ["", "MIT OR", "(MIT", "MIT)", "AND MIT", "MIT WITH", "MIT / BSD"])
+def test_parse_expression_rejects_malformed(bad):
+    with pytest.raises(ls.LicenseParseError):
+        ls.parse_expression(bad)
+
+
+def test_expression_round_trip_keeps_grouping():
+    tree = ls.parse_expression("(MIT OR Apache-2.0) AND BSD-3-Clause")
+    assert ls.format_expression(tree) == "(MIT OR Apache-2.0) AND BSD-3-Clause"
+    assert ls.expression_ids(tree) == ["MIT", "Apache-2.0", "BSD-3-Clause"]
+
+
+# --- resolving one package ------------------------------------------------
+
+
+def test_license_expression_wins_over_other_fields():
+    result = ls.resolve(
+        pkg(license_expression="MIT", license="GPL",
+            classifiers=["License :: OSI Approved :: GNU General Public License v3 (GPLv3)"]),
+        POLICY,
+    )
+    assert (result["status"], result["expression"], result["source"]) == (
+        "allowed", "MIT", "license-expression")
+
+
+def test_free_text_field_alias_resolves():
+    result = ls.resolve(pkg(license="Apache 2.0"), POLICY)
+    assert (result["status"], result["expression"]) == ("allowed", "Apache-2.0")
+
+
+def test_field_or_expression_beats_and_of_classifiers():
+    result = ls.resolve(
+        pkg(license="MIT OR Apache-2.0",
+            classifiers=["License :: OSI Approved :: MIT License",
+                         "License :: OSI Approved :: Apache Software License"]),
+        POLICY,
+    )
+    assert result["expression"] == "MIT OR Apache-2.0"
+
+
+def test_classifier_used_when_field_is_full_license_text():
+    result = ls.resolve(
+        pkg(license="Permission is hereby granted...\n" * 5,
+            classifiers=["License :: OSI Approved :: MIT License"]),
+        POLICY,
+    )
+    assert (result["status"], result["source"]) == ("allowed", "classifier")
+
+
+def test_several_classifiers_are_read_as_and():
+    result = ls.resolve(
+        pkg(classifiers=["License :: OSI Approved :: MIT License",
+                         "License :: OSI Approved :: GNU General Public License v3 (GPLv3)"]),
+        POLICY,
+    )
+    assert result["status"] == "not-allowed"
+    assert "GPL-3.0-only" in result["detail"]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"license": "BSD", "classifiers": ["License :: OSI Approved :: BSD License"]},
+        {"license": "Proprietary"},
+        {"license": "see LICENSE file"},
+        {"classifiers": ["License :: Other/Proprietary License"]},
+        {"license_expression": "MIT OR"},
+    ],
+)
+def test_missing_or_vague_license_is_unknown(fields):
+    result = ls.resolve(pkg(**fields), POLICY)
+    assert result["status"] == "unknown"
+    assert result["expression"] is None
+    assert result["detail"]
+
+
+def test_known_but_disallowed_free_text_is_not_allowed_rather_than_unknown():
+    result = ls.resolve(pkg(license="GPL-3.0-or-later"), POLICY)
+    assert result["status"] == "not-allowed"
+
+
+def test_override_applies_only_to_the_reviewed_statement():
+    reviewed = pkg("vague-pkg", classifiers=["License :: OSI Approved :: BSD License"])
+    result = ls.resolve(reviewed, POLICY)
+    assert (result["status"], result["source"], result["expression"]) == (
+        "allowed", "override", "BSD-3-Clause")
+
+    changed = pkg("vague-pkg", license_expression="GPL-3.0-only")
+    result = ls.resolve(changed, POLICY)
+    assert (result["status"], result["source"]) == ("not-allowed", "license-expression")
+
+
+# --- scopes and the report ------------------------------------------------
+
+
+def collection(scope: str, packages: list[dict], *, platform: str = "Linux",
+               lock: str | None = None, exclude_lock: str | None = None,
+               ecosystem: str = "pypi") -> dict:
+    return {"scope": scope, "title": scope.title(), "ecosystem": ecosystem, "lock": lock,
+            "exclude_lock": exclude_lock, "platform": platform, "python": "3.11.0",
+            "packages": packages}
+
+
+def test_scope_merges_platforms_and_covers_every_pin(temp_dir):
+    (temp_dir / "req.lock").write_text(
+        "click==8.4.2\ncolorama==0.4.6 ; sys_platform == 'win32'\n", encoding="utf-8")
+    linux = collection("runtime", [pkg("click", "8.4.2", license_expression="MIT"),
+                                   pkg("pip", "25.0", license_expression="MIT")],
+                       lock="req.lock")
+    windows = collection("runtime", [pkg("click", "8.4.2", license_expression="MIT",
+                                         binaries=["click/_speed.pyd"]),
+                                     pkg("colorama", "0.4.6", license_expression="BSD-3-Clause")],
+                         platform="Windows", lock="req.lock")
+    (scope,) = ls.build_scopes([linux, windows], temp_dir, POLICY)
+    assert scope["problems"] == []
+    assert (scope["pins"], scope["pins_covered"]) == (2, 2)
+    click = next(p for p in scope["packages"] if p["name"] == "click")
+    assert click["platforms"] == ["Linux", "Windows"]
+    assert click["binaries"] == ["click/_speed.pyd"]
+    assert [p["name"] for p in scope["packages"]] == ["click", "colorama"]  # pip is the installer
+
+
+def test_scope_reports_unscanned_pin_wrong_version_and_unpinned_package(temp_dir):
+    (temp_dir / "req.lock").write_text(
+        "click==8.4.2\ncolorama==0.4.6\nidna==3.18\n", encoding="utf-8")
+    linux = collection("runtime", [pkg("click", "8.4.2", license_expression="MIT"),
+                                   pkg("idna", "3.17", license_expression="MIT"),
+                                   pkg("stray", "1.0", license_expression="MIT")],
+                       lock="req.lock")
+    (scope,) = ls.build_scopes([linux], temp_dir, POLICY)
+    text = "\n".join(scope["problems"])
+    assert "not scanned: colorama==0.4.6" in text
+    assert "not scanned: idna==3.18" in text
+    assert "not pinned in req.lock: stray 1.0" in text
+    assert scope["pins_covered"] == 1
+
+
+def test_unlocked_scope_drops_packages_that_belong_to_the_excluded_lock(temp_dir):
+    (temp_dir / "req.lock").write_text("requests==2.33.1\n", encoding="utf-8")
+    extras = collection("extras", [pkg("requests", "2.33.1", license_expression="Apache-2.0"),
+                                   pkg("pip", "25.0", license_expression="MIT"),
+                                   pkg("detect-secrets", "1.5.0", license_expression="Apache-2.0")],
+                        exclude_lock="req.lock")
+    (scope,) = ls.build_scopes([extras], temp_dir, POLICY)
+    assert [p["name"] for p in scope["packages"]] == ["detect-secrets"]
+    assert scope["pins"] is None
+
+
+def run_report(temp_dir: Path, collections: list[dict], required: list[str]) -> tuple[int, str, dict]:
+    inputs = temp_dir / "inputs"
+    inputs.mkdir()
+    for index, item in enumerate(collections):
+        (inputs / f"{index}.json").write_text(json.dumps(item), encoding="utf-8")
+    policy = temp_dir / "policy.toml"
+    policy.write_text(
+        'allow = ["MIT", "MPL-2.0"]\n'
+        '[overrides.vague]\ndeclared = "BSD License"\nlicense = "MIT"\nreason = "r"\n'
+        '[overrides.gone]\ndeclared = "x"\nlicense = "MIT"\nreason = "r"\n'
+        '[notes]\nbundler = "bundles a compiler"\n',
+        encoding="utf-8",
+    )
+    argv = ["report", "--policy", str(policy), "--inputs", str(inputs), "--repo", str(temp_dir),
+            "--markdown", str(temp_dir / "out.md"), "--json", str(temp_dir / "out.json")]
+    for scope in required:
+        argv += ["--require-scope", scope]
+    code = ls.main(argv)
+    return (code, (temp_dir / "out.md").read_text(encoding="utf-8"),
+            json.loads((temp_dir / "out.json").read_text(encoding="utf-8")))
+
+
+def test_report_passes_and_describes_what_it_found(temp_dir, monkeypatch):
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    packages = [
+        pkg("plain", license_expression="MIT"),
+        pkg("weak", license_expression="MPL-2.0"),
+        pkg("vague", classifiers=["License :: OSI Approved :: BSD License"]),
+        pkg("bundler", license_expression="MIT"),
+        pkg("native", license_expression="MIT", binaries=["native/_x.so"],
+            vendored_libraries=["native.libs/libz-1.so"]),
+    ]
+    code, markdown, data = run_report(temp_dir, [collection("npm", packages, ecosystem="npm")], ["npm"])
+    assert code == 0
+    assert data["problems"] == []
+    assert "**Result: PASS**" in markdown
+    assert "weak 1.0: `MPL-2.0`, weak" in markdown
+    assert "the package declares `BSD License`; recorded as `MIT`" in markdown
+    assert "no longer apply" in markdown and "gone" in markdown
+    assert "| bundler 1.0 | npm | 0 | - | bundles a compiler |" in markdown
+    assert "| native 1.0 | npm | 1 | libz-1.so | - |" in markdown
+
+
+@pytest.mark.parametrize(
+    "bad, expected",
+    [
+        (pkg("nolicense"), "unknown"),
+        (pkg("copyleft", license_expression="GPL-3.0-only"), "not-allowed"),
+    ],
+)
+def test_report_fails_on_unknown_and_disallowed_licenses(temp_dir, monkeypatch, bad, expected):
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    code, markdown, data = run_report(
+        temp_dir, [collection("npm", [pkg("ok", license_expression="MIT"), bad], ecosystem="npm")],
+        ["npm"])
+    assert code == 1
+    assert "**Result: FAIL**" in markdown
+    assert any(bad["name"] in p and expected in p for p in data["problems"])
+
+
+def test_report_fails_when_a_required_scope_has_no_results(temp_dir, monkeypatch):
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    code, _, data = run_report(
+        temp_dir, [collection("npm", [pkg("ok", license_expression="MIT")], ecosystem="npm")],
+        ["npm", "runtime"])
+    assert code == 1
+    assert any("'runtime' produced no scan results" in p for p in data["problems"])
+
+
+def test_report_appends_to_the_actions_step_summary(temp_dir, monkeypatch):
+    summary = temp_dir / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setenv("GITHUB_SHA", "abc123")
+    run_report(temp_dir, [collection("npm", [pkg("ok", license_expression="MIT")], ecosystem="npm")],
+               ["npm"])
+    assert "commit `abc123`" in summary.read_text(encoding="utf-8")
+
+
+# --- collection -----------------------------------------------------------
+
+
+class FakeMetadata(dict):
+    def get_all(self, key):
+        value = self.get(key)
+        if value is None:
+            return None
+        return value if isinstance(value, list) else [value]
+
+
+def test_describe_distribution_ignores_generated_launchers_and_splits_vendored_libraries():
+    dist = SimpleNamespace(
+        metadata=FakeMetadata({
+            "Name": "Demo_Pkg",
+            "License-Expression": "MIT",
+            "Classifier": ["License :: OSI Approved :: MIT License", "Programming Language :: Python"],
+        }),
+        version="2.0",
+        files=[
+            "../../Scripts/demo.exe",          # launcher pip generated for the entry point
+            "../../Scripts/shipped-tool.exe",  # a real binary the wheel ships as a script
+            "demo/_speed.cp311-win_amd64.pyd",
+            "demo/lib/libfoo.so.3",
+            "demo_pkg.libs/libz-1a2b.so.1",
+            "demo/__init__.py",
+            "demo_pkg-2.0.dist-info/licenses/LICENSE",
+            "demo_pkg-2.0.dist-info/METADATA",
+        ],
+        entry_points=[SimpleNamespace(name="demo", group="console_scripts")],
+    )
+    described = ls.describe_distribution(dist)
+    assert described["name"] == "demo-pkg"
+    assert described["classifiers"] == ["License :: OSI Approved :: MIT License"]
+    assert described["license_files"] == ["LICENSE"]
+    assert described["binaries"] == [
+        "../../Scripts/shipped-tool.exe", "demo/_speed.cp311-win_amd64.pyd", "demo/lib/libfoo.so.3"]
+    assert described["vendored_libraries"] == ["demo_pkg.libs/libz-1a2b.so.1"]
+
+
+def test_npm_tree_walk_finds_scoped_and_nested_packages(temp_dir):
+    def write(path: str, manifest: dict) -> Path:
+        directory = temp_dir / path
+        directory.mkdir(parents=True)
+        (directory / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return directory
+
+    top = write("node_modules/top", {"name": "top", "version": "1.0.0", "license": "MIT"})
+    (top / "LICENSE").write_text("MIT", encoding="utf-8")
+    (top / "build").mkdir()
+    (top / "build" / "addon.node").write_bytes(b"\0")
+    write("node_modules/@scope/pkg", {"name": "@scope/pkg", "version": "2.0.0",
+                                      "license": {"type": "ISC"}})
+    write("node_modules/top/node_modules/nested", {"name": "nested", "version": "0.1.0",
+                                                   "licenses": [{"type": "MIT"}, {"type": "Apache-2.0"}]})
+    write("node_modules/nolicense", {"name": "nolicense", "version": "3.0.0"})
+    (temp_dir / "node_modules" / ".bin").mkdir()
+
+    packages = {p["name"]: p for p in ls.iter_npm_packages(temp_dir)}
+    assert set(packages) == {"top", "@scope/pkg", "nested", "nolicense"}
+    assert packages["top"]["binaries"] == ["build/addon.node"]
+    assert packages["top"]["license_files"] == ["LICENSE"]
+    assert packages["@scope/pkg"]["license_expression"] == "ISC"
+    assert packages["nested"]["license_expression"] == "MIT OR Apache-2.0"
+    assert packages["nolicense"]["license_expression"] is None
+
+
+# --- workflow helpers and the committed policy ----------------------------
+
+
+def test_optional_requirements_skips_the_named_extras():
+    text = (
+        '[project]\nname = "x"\n'
+        '[project.optional-dependencies]\n'
+        'safety = ["detect-secrets>=1.4.0"]\nall = ["detect-secrets>=1.4.0", "extra-one"]\n'
+        'dev = ["pytest"]\n'
+    )
+    assert ls.optional_requirements(text, ["dev"]) == ["detect-secrets>=1.4.0", "extra-one"]
+
+
+def test_committed_policy_loads_and_every_override_is_allowed():
+    policy = ls.Policy.load(REPO_ROOT / ".github" / "license-policy.toml")
+    assert "apache-2.0" in policy.allow
+    for name, entry in policy.overrides.items():
+        assert ls.is_allowed(ls.parse_expression(entry["license"]), policy.allow), name
+        assert entry["reason"].strip(), name
+
+
+def test_policy_rejects_an_override_without_a_reason(temp_dir):
+    path = temp_dir / "policy.toml"
+    path.write_text('allow = ["MIT"]\n[overrides.x]\ndeclared = "BSD"\nlicense = "MIT"\n',
+                    encoding="utf-8")
+    with pytest.raises(SystemExit):
+        ls.Policy.load(path)

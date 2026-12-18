@@ -62,6 +62,7 @@ Three lock files enforce hash-pinned reproducibility across the CI lifecycle:
 | pip-audit in CI | Catches known-vulnerable dependencies in what we ship and what CI executes | Required status check: two separate runs, `pip-audit -r requirements.lock` and `pip-audit -r requirements-dev.lock` (the locks pin different versions of shared transitive deps, so one combined env would conflict); the second runs even when the first fails, so one run reports both — no suppression flags, real vulns fail CI |
 | Daily scheduled pip-audit | Background monitoring between commits: audits the committed `requirements.lock` and `requirements-dev.lock`, the same files the CI check gates on, then a fresh resolution of the runtime ranges in `pyproject.toml` | Creates GitHub issue if vulnerabilities found |
 | Dependabot (pip + github-actions) | Automated update PRs for security patches | Weekly, creates PRs automatically |
+| License scan | Keeps every dependency, direct and transitive, under a license on the allow list in `.github/license-policy.toml` | `License Scan` workflow on every pull request, on every push to `main` and weekly: installs each lock file, reads the license each package declares, and fails on a license that is not allowed, a package with no usable license statement, or a lock pin that was not scanned. Also covers the optional extras and the TypeScript plugin's npm packages, which are not locked. GitHub's dependency review action runs beside it on pull requests as a second opinion |
 
 ### Build and publish integrity
 
