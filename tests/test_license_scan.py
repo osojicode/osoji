@@ -305,6 +305,7 @@ def test_report_fails_when_a_required_scope_has_no_results(temp_dir, monkeypatch
 def test_report_appends_to_the_actions_step_summary(temp_dir, monkeypatch):
     summary = temp_dir / "summary.md"
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.delenv("LICENSE_SCAN_COMMIT", raising=False)
     monkeypatch.setenv("GITHUB_SHA", "abc123")
     run_report(temp_dir, [collection("npm", [pkg("ok", license_expression="MIT")], ecosystem="npm")],
                ["npm"])

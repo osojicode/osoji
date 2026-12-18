@@ -135,6 +135,8 @@ jobs:
       # installed, and on a scope that produced no results. The report is
       # written to the run summary either way.
       - name: Check every package against the license policy
+        env:
+          LICENSE_SCAN_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           mkdir -p license-report
           python scripts/license_scan.py report \

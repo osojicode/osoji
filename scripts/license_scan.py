@@ -730,7 +730,9 @@ def cmd_report(args: argparse.Namespace) -> int:
     for scope in scopes:
         problems += [f"[{scope['title']}] {p}" for p in scope["problems"]]
 
-    commit = os.environ.get("GITHUB_SHA", "local")
+    # On pull requests GITHUB_SHA is a temporary merge commit; the workflow
+    # passes the commit that was actually pushed.
+    commit = os.environ.get("LICENSE_SCAN_COMMIT") or os.environ.get("GITHUB_SHA", "local")
     when = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     markdown = render_markdown(scopes, policy, problems, commit, when)
     if args.markdown:

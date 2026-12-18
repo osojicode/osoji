@@ -65,8 +65,8 @@ reason = "LICENSE.txt in scipy 1.17.1 opens with the three-clause BSD text (read
 # vendored copy of another project. They are shown in the report and do not
 # change whether the package passes.
 [notes]
-scipy = "Development only. Its license file lists bundled OpenBLAS (BSD-3-Clause), LAPACK (BSD-3-Clause-Open-MPI) and the GCC runtime library (GPL-3.0-or-later WITH GCC-exception-3.1, which permits this use)."
-numpy = "Development only, required by scipy. Bundles the same OpenBLAS, LAPACK and GCC runtime library as scipy; the Windows wheel also carries a Microsoft C++ runtime DLL."
+scipy = "Development only. Its license file lists bundled OpenBLAS (BSD-3-Clause), LAPACK (BSD-3-Clause-Open-MPI), the GCC runtime library libgfortran (GPL-3.0-or-later WITH GCC-exception-3.1) and, on Linux, libquadmath (LGPL-2.1-or-later)."
+numpy = "Development only, required by scipy. Its wheels carry the same libraries by file name (OpenBLAS, libgfortran, and libquadmath on Linux); the Windows wheel also carries a Microsoft C++ runtime DLL."
 claude-agent-sdk = "Development only. The wheel includes the Claude Code command-line program, which is proprietary Anthropic software under Anthropic's own terms and is not covered by the SDK's MIT license."
 cryptography = "The project documents that its published wheels statically link OpenSSL (Apache-2.0)."
 "@ts-morph/common" = "Ships a copy of the TypeScript compiler (Apache-2.0, Microsoft) as dist/typescript.js."
