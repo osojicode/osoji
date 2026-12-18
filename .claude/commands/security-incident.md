@@ -40,9 +40,9 @@ Prevent the vulnerable version from being installed anywhere.
    ```
 3. Verify containment:
    ```bash
-   pip install -e "."
-   pip-audit
-   pip show <package>
+   pip-audit -r requirements.lock
+   pip-audit -r requirements-dev.lock
+   grep -n "^<package>==" requirements*.lock
    ```
 4. Run tests to confirm nothing is broken:
    ```bash
@@ -75,7 +75,7 @@ Determine whether any CI run or released version was exposed.
 Once a patched version is available:
 
 1. Update `pyproject.toml` — raise or remove the upper-bound pin from Phase 1.
-2. Regenerate lock file and re-run pip-audit and tests.
+2. Regenerate the lock files and re-run pip-audit and tests.
 3. Create a PR with all changes:
    ```bash
    git checkout -b security/<package>-<date>

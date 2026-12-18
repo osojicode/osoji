@@ -27,10 +27,13 @@ If no arguments are provided, run a standard scan and report findings.
 
 ## Phase 1 — Scan
 
-Run pip-audit against the current environment:
+Run pip-audit against the committed lock files (what CI installs and gates
+on), then against a fresh resolution of the ranges in `pyproject.toml`:
 
 ```bash
-pip-audit
+pip-audit -r requirements.lock
+pip-audit -r requirements-dev.lock
+pip-audit .
 ```
 
 If `$ARGUMENTS` contains `--json`, also capture structured output:

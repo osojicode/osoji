@@ -33,7 +33,8 @@ jobs:
           python-version: "3.13"
       # CI tooling (pip-audit, uv) installed with hash verification —
       # no unverified code runs in a context that has secret access.
-      - run: pip install --require-hashes -r requirements-tools.lock
+      - id: tools
+        run: pip install --require-hashes -r requirements-tools.lock
       # Audit both project lock files. Scoped to what we ship (runtime) and
       # what our CI executes (dev); excludes the runner's system pip and CI
       # tooling (hash-pinned above).
@@ -43,13 +44,14 @@ jobs:
       # resolution), so combining them into one pip-audit env triggers a
       # dependency conflict before any auditing happens.
       #
-      # Every step after the first runs even when an earlier one failed
-      # (`!cancelled()`), so one run reports every vulnerable lock and every
-      # stale lock. The job still fails if any step failed.
+      # Every step after the first runs even when an earlier one failed, so
+      # one run reports every vulnerable lock and every stale lock. They are
+      # skipped only when the tooling install itself failed. The job still
+      # fails if any step failed.
       - name: Audit runtime dependencies
         run: pip-audit -r requirements.lock
       - name: Audit dev dependencies
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: pip-audit -r requirements-dev.lock
       # Regenerate locks in place. `uv pip compile` uses the existing target
       # as a stability reference, so in-place regen is deterministic — any
@@ -60,7 +62,7 @@ jobs:
       # compiled here on 3.13 would omit pins that 3.11 and 3.12 need and
       # `pip install --require-hashes` would fail on those versions.
       - name: Verify requirements.lock is fresh (runtime deps)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           uv pip compile pyproject.toml --generate-hashes --universal --python-version 3.11 -o requirements.lock --quiet
           if ! git diff --quiet requirements.lock; then
@@ -70,7 +72,7 @@ jobs:
             exit 1
           fi
       - name: Verify requirements-dev.lock is fresh (runtime + dev deps)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           uv pip compile pyproject.toml --extra dev --generate-hashes --universal --python-version 3.11 -o requirements-dev.lock --quiet
           if ! git diff --quiet requirements-dev.lock; then
@@ -80,7 +82,7 @@ jobs:
             exit 1
           fi
       - name: Verify requirements-tools.lock is fresh (CI tooling)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           uv pip compile requirements-tools.in --generate-hashes --universal --python-version 3.11 -o requirements-tools.lock --quiet
           if ! git diff --quiet requirements-tools.lock; then

@@ -21,13 +21,16 @@ jobs:
       - run: pip install --require-hashes -r requirements-tools.lock
       # Audit the committed project lock files: they are what CI installs
       # and what the required `audit` check gates on. Then audit a fresh
-      # resolution of the ranges in pyproject.toml, which is what a new
-      # `pip install` of the published package gets. Every target is audited
-      # even when an earlier one has findings, so the issue lists all of them.
+      # resolution of the runtime ranges in pyproject.toml, which is what a
+      # new `pip install` of the published package gets. Every target is
+      # audited even when an earlier one has findings, so the issue lists all
+      # of them. A non-zero exit without a vulnerability report (network or
+      # resolver failure) fails the run instead of filing an issue.
       - name: Run pip-audit on the lock files and a fresh resolution
         id: audit
         run: |
           FOUND=false
+          ERRORED=false
           : > /tmp/audit.txt
           for TARGET in "-r requirements.lock" "-r requirements-dev.lock" "."; do
             echo "== pip-audit ${TARGET} ==" | tee -a /tmp/audit.txt
@@ -37,10 +40,15 @@ jobs:
             set -e
             tee -a /tmp/audit.txt < /tmp/audit-one.txt
             if [ $AUDIT_EXIT -ne 0 ]; then
-              FOUND=true
+              if grep -q "known vulnerabilit" /tmp/audit-one.txt; then
+                FOUND=true
+              else
+                ERRORED=true
+              fi
             fi
           done
           echo "found=${FOUND}" >> "$GITHUB_OUTPUT"
+          echo "errored=${ERRORED}" >> "$GITHUB_OUTPUT"
       - name: Create or update issue
         if: steps.audit.outputs.found == 'true'
         env:
@@ -83,3 +91,8 @@ jobs:
               --label "security" \
               --body "$BODY"
           fi
+      - name: Fail when an audit could not run
+        if: steps.audit.outputs.errored == 'true'
+        run: |
+          echo "::error::pip-audit exited non-zero without reporting vulnerabilities; see the audit step output"
+          exit 1
