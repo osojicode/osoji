@@ -41,8 +41,8 @@ jobs:
       fail-fast: false
       matrix:
         # The lock files are universal: some pins install only on Windows.
-        # Linux and Windows together install every pin; the report job fails
-        # if any pin was installed on neither.
+        # Linux and Windows together install every pin; the `license-scan`
+        # job fails if any pin was installed on neither.
         os: [ubuntu-latest, windows-latest]
     defaults:
       run:
