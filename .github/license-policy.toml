@@ -30,7 +30,6 @@ allow = [
     # shared; code that merely uses the library is unaffected. osoji uses
     # these packages unmodified and does not bundle them: users install them
     # from PyPI.
-    "MPL-2.0",
 ]
 
 # Overrides record a license that a person read from the package's license
@@ -44,11 +43,6 @@ allow = [
 # An override applies only while the package still declares exactly
 # `declared`. If a new version changes its statement, the override stops
 # applying and the new statement is evaluated on its own.
-
-[overrides.colorama]
-declared = "BSD License"
-license = "BSD-3-Clause"
-reason = "LICENSE.txt in colorama 0.4.6 is the three-clause BSD text (read 2026-12-18)."
 
 [overrides.pyasn1-modules]
 declared = "BSD; BSD License"
