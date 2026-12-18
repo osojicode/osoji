@@ -96,7 +96,12 @@ no human code reviewer; the CI pipeline is the merge gate.
    If you changed `requirements-tools.in`, also run
    `uv pip compile requirements-tools.in --generate-hashes --universal --python-version 3.11 -o requirements-tools.lock`.
    CI fails when a committed lock differs from what these commands produce.
-7. Submit a pull request. CI will run automatically.
+7. If you added or upgraded a dependency, the `License Scan` workflow checks
+   its license, and the licenses of everything it pulls in, against the allow
+   list in `.github/license-policy.toml`. If the scan fails, the run summary
+   names the package and the reason. Do not add a license to the allow list
+   without the project owner's agreement.
+8. Submit a pull request. CI will run automatically.
 
 ## Reporting bugs
 
