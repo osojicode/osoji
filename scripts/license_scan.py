@@ -46,9 +46,9 @@ from typing import Any, Iterable
 
 _PIN_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;\\]+)")
 
-# Installed by `python -m venv` itself; never part of a scanned scope unless a
-# lock pins them.
-_INSTALLER_PACKAGES = frozenset({"pip", "setuptools", "wheel"})
+# The installer every virtual environment starts with. It is part of a scope
+# only when that scope's lock pins it.
+_INSTALLER_PACKAGES = frozenset({"pip"})
 
 
 def normalize_name(name: str) -> str:
@@ -56,13 +56,17 @@ def normalize_name(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def parse_lock(text: str) -> dict[str, str]:
-    """Return ``{normalised name: version}`` for every pin in a lock file."""
-    pins: dict[str, str] = {}
+def parse_lock(text: str) -> set[tuple[str, str]]:
+    """Return every ``(normalised name, version)`` pin in a lock file.
+
+    A universal lock can pin one name at two versions under different
+    markers, so pins are pairs, not a name-to-version mapping.
+    """
+    pins: set[tuple[str, str]] = set()
     for line in text.splitlines():
         match = _PIN_RE.match(line)
         if match:
-            pins[normalize_name(match.group(1))] = match.group(2)
+            pins.add((normalize_name(match.group(1)), match.group(2)))
     return pins
 
 
@@ -241,6 +245,7 @@ _FIELD_ALIASES = {
     "mpl 2.0": "MPL-2.0",
     "mozilla public license 2.0": "MPL-2.0",
     "psf": "PSF-2.0",
+    "psfl": "PSF-2.0",
     "python software foundation license": "PSF-2.0",
     "the unlicense": "Unlicense",
 }
@@ -302,19 +307,74 @@ def _from_field(field: str, allow: frozenset[str]) -> Node | None:
     return tree
 
 
-def _from_classifiers(classifiers: Iterable[str]) -> Node | None:
-    ids: list[str] = []
+# Classifiers that name a family, not one license. They cannot resolve a
+# package on their own; they are accepted beside a License field that names a
+# member of the family.
+_CLASSIFIER_FAMILIES = {
+    "License :: OSI Approved :: BSD License": "bsd-",
+}
+
+
+def _classifier_covers(classifier: str, ident: str) -> bool:
+    exact = _CLASSIFIER_IDS.get(classifier)
+    if exact is not None:
+        return exact.lower() == ident.lower()
+    family = _CLASSIFIER_FAMILIES.get(classifier)
+    return family is not None and ident.lower().startswith(family)
+
+
+def _resolve_own_metadata(package: dict[str, Any], allow: frozenset[str]) -> tuple[Node | None, str, str]:
+    """Resolve from the package's own statements: ``(tree, source, detail)``.
+
+    Every statement the package makes has to be understood, and the License
+    field and the classifiers have to agree. Otherwise the result is unknown:
+    a clear statement never outvotes an unclear or conflicting one.
+    """
+    expression = package.get("license_expression")
+    if expression:
+        # PEP 639: License-Expression is the authoritative statement.
+        try:
+            return parse_expression(expression), "license-expression", ""
+        except LicenseParseError as exc:
+            return None, "", f"License-Expression does not parse: {exc}"
+
+    field = (package.get("license") or "").strip()
+    if field.upper() == "UNKNOWN":
+        field = ""
+    classifiers = list(package.get("classifiers") or [])
+    declared = declared_text(package)
+    vague = f"declared license is not specific enough: {declared!r}"
+
+    if not field:
+        if not classifiers:
+            return None, "", "no license declared in the package metadata"
+        ids: list[str] = []
+        for classifier in classifiers:
+            ident = _CLASSIFIER_IDS.get(classifier)
+            if ident is None:
+                return None, "", vague
+            if ident not in ids:
+                ids.append(ident)
+        # Several classifiers do not say whether they mean "and" or "or";
+        # "and" is the reading that cannot under-report an obligation.
+        tree: Node = ("id", ids[0]) if len(ids) == 1 else ("and", [("id", i) for i in ids])
+        return tree, "classifier", ""
+
+    tree_or_none = _from_field(field, allow)
+    if tree_or_none is None:
+        if "\n" in field or len(field) > _FIELD_MAX_LEN:
+            return None, "", ("the License field holds free text, not a license name; "
+                              f"classifiers: {declared!r}")
+        return None, "", vague
+    field_ids = [i.split(" WITH ")[0] for i in expression_ids(tree_or_none)]
     for classifier in classifiers:
-        ident = _CLASSIFIER_IDS.get(classifier)
-        if ident is None:
-            return None
-        if ident not in ids:
-            ids.append(ident)
-    if not ids:
-        return None
-    # Several classifiers do not say whether they mean "and" or "or"; treating
-    # them as "and" is the reading that cannot under-report an obligation.
-    return ("id", ids[0]) if len(ids) == 1 else ("and", [("id", i) for i in ids])
+        if not any(_classifier_covers(classifier, ident) for ident in field_ids):
+            return None, "", f"License field and classifiers disagree: {declared!r}"
+    if classifiers:
+        for ident in field_ids:
+            if not any(_classifier_covers(classifier, ident) for classifier in classifiers):
+                return None, "", f"License field and classifiers disagree: {declared!r}"
+    return tree_or_none, "license-field", ""
 
 
 def resolve(package: dict[str, Any], policy: "Policy") -> dict[str, Any]:
@@ -323,40 +383,28 @@ def resolve(package: dict[str, Any], policy: "Policy") -> dict[str, Any]:
     ``status`` is ``allowed``, ``not-allowed`` or ``unknown``.
     """
     declared = declared_text(package)
-    override = policy.overrides.get(normalize_name(package["name"]))
-    tree: Node | None = None
-    source = ""
-    detail = ""
+    tree, source, detail = _resolve_own_metadata(package, policy.allow)
 
-    if override is not None and override.get("declared", "") == declared:
-        tree = parse_expression(override["license"])
-        source = "override"
-        detail = override.get("reason", "")
-    elif package.get("license_expression"):
-        try:
-            tree = parse_expression(package["license_expression"])
-            source = "license-expression"
-        except LicenseParseError as exc:
-            detail = f"License-Expression does not parse: {exc}"
-    else:
-        tree = _from_field(package.get("license") or "", policy.allow)
-        source = "license-field"
-        if tree is None:
-            tree = _from_classifiers(package.get("classifiers") or [])
-            source = "classifier"
-        if tree is None:
-            source = ""
-            detail = (
-                f"declared license is not specific enough: {declared!r}"
-                if declared
-                else "no license declared in the package metadata"
-            )
+    # An override fills in for metadata that does not resolve. It never
+    # replaces a license the package states clearly, and it holds only for the
+    # version and the statement that were reviewed.
+    override = policy.overrides.get(normalize_name(package["name"]))
+    if tree is None and override is not None:
+        if override["version"] != package["version"]:
+            detail += (f"; the override in the policy file was recorded for version "
+                       f"{override['version']}: read this version's license file and update it")
+        elif override["declared"] != declared:
+            detail += "; the override in the policy file was recorded for a different statement"
+        else:
+            tree = parse_expression(override["license"])
+            source = "override"
+            detail = override["reason"]
 
     if tree is None:
         return {"expression": None, "source": source, "status": "unknown",
                 "detail": detail, "declared": declared}
     status = "allowed" if is_allowed(tree, policy.allow) else "not-allowed"
-    if status == "not-allowed" and not detail:
+    if status == "not-allowed":
         refused = [i for i in expression_ids(tree) if not _id_allowed(i, policy.allow)]
         detail = "not on the allow list: " + ", ".join(refused)
     return {"expression": format_expression(tree), "source": source,
@@ -380,11 +428,13 @@ class Policy:
     def load(cls, path: Path) -> "Policy":
         data = tomllib.loads(path.read_text(encoding="utf-8"))
         allow = data.get("allow")
-        if not isinstance(allow, list) or not allow:
-            raise SystemExit(f"{path}: 'allow' must be a non-empty list")
+        if not isinstance(allow, list) or not allow or not all(
+            isinstance(item, str) and item.strip() for item in allow
+        ):
+            raise SystemExit(f"{path}: 'allow' must be a non-empty list of license identifiers")
         overrides = data.get("overrides") or {}
         for name, entry in overrides.items():
-            missing = {"license", "declared", "reason"} - set(entry)
+            missing = {"license", "declared", "reason", "version"} - set(entry)
             if missing:
                 raise SystemExit(f"{path}: override {name!r} lacks {sorted(missing)}")
             parse_expression(entry["license"])
@@ -467,7 +517,8 @@ def describe_npm_package(directory: Path) -> dict[str, Any] | None:
         declared = declared.get("type")
     if not declared and isinstance(data.get("licenses"), list):
         types = [e.get("type") for e in data["licenses"] if isinstance(e, dict) and e.get("type")]
-        declared = " OR ".join(types) or None
+        # The legacy array does not say "and" or "or"; read it as "and".
+        declared = " AND ".join(types) or None
     binaries = sorted(
         p.relative_to(directory).as_posix()
         for p in directory.rglob("*")
@@ -526,6 +577,7 @@ def _write_collection(args: argparse.Namespace, ecosystem: str, packages: list[d
         "ecosystem": ecosystem,
         "lock": getattr(args, "lock", None),
         "exclude_lock": getattr(args, "exclude_lock", None),
+        "allow_empty": bool(getattr(args, "allow_empty", False)),
         "platform": platform.system(),
         "python": platform.python_version(),
         "packages": packages,
@@ -551,24 +603,34 @@ def build_scopes(collections: list[dict[str, Any]], repo: Path, policy: Policy) 
     for scope_id, parts in by_scope.items():
         first = parts[0]
         pins = parse_lock((repo / first["lock"]).read_text(encoding="utf-8")) if first.get("lock") else None
+        pin_names = {name for name, _ in pins} if pins is not None else set()
         excluded = (
             parse_lock((repo / first["exclude_lock"]).read_text(encoding="utf-8"))
             if first.get("exclude_lock")
-            else {}
+            else set()
         )
+        excluded_names = {name for name, _ in excluded}
         merged: dict[tuple[str, str], dict[str, Any]] = {}
         unexpected: set[str] = set()
+        changed: set[str] = set()
         for part in parts:
             for package in part["packages"]:
-                name = package["name"]
-                if part["ecosystem"] == "pypi":
-                    if pins is not None and name not in pins:
+                name, version = package["name"], package["version"]
+                if part["ecosystem"] == "pypi" and pins is not None:
+                    if name not in pin_names:
                         if name not in _INSTALLER_PACKAGES:
-                            unexpected.add(f"{name} {package['version']} ({part['platform']})")
+                            unexpected.add(f"{name} {version} ({part['platform']})")
                         continue
-                    if pins is None and (name in excluded or name in _INSTALLER_PACKAGES):
+                elif part["ecosystem"] == "pypi":
+                    if (name, version) in excluded:
+                        continue  # belongs to the excluded lock's scope, unchanged
+                    if name in excluded_names:
+                        # Installing this scope replaced a locked package: it
+                        # is part of this scope now, and worth saying so.
+                        changed.add(f"{name} {version} ({part['platform']})")
+                    elif name in _INSTALLER_PACKAGES:
                         continue
-                entry = merged.setdefault((name, package["version"]), {**package, "platforms": []})
+                entry = merged.setdefault((name, version), {**package, "platforms": []})
                 entry["platforms"].append(part["platform"])
                 for key in ("binaries", "vendored_libraries"):
                     entry[key] = sorted(set(entry[key]) | set(package[key]))
@@ -583,11 +645,19 @@ def build_scopes(collections: list[dict[str, Any]], repo: Path, policy: Policy) 
         covered = None
         if pins is not None:
             scanned = {(p["name"], p["version"]) for p in packages}
-            missing = sorted(f"{n}=={v}" for n, v in pins.items() if (n, v) not in scanned)
+            missing = sorted(f"{n}=={v}" for n, v in pins - scanned)
             covered = len(pins) - len(missing)
             problems += [f"pinned in {first['lock']} but not scanned: {m}" for m in missing]
+            problems += [
+                f"installed at a version {first['lock']} does not pin: {p['name']} {p['version']}"
+                for p in packages if (p["name"], p["version"]) not in pins
+            ]
             problems += [f"installed but not pinned in {first['lock']}: {u}" for u in sorted(unexpected)]
-        if not packages:
+        problems += [
+            f"installing this scope changed a package pinned in {first['exclude_lock']}: {c}"
+            for c in sorted(changed)
+        ]
+        if not packages and not all(part.get("allow_empty") for part in parts):
             problems.append("no packages were scanned")
         for package in packages:
             if package["status"] != "allowed":
@@ -714,8 +784,34 @@ def render_markdown(scopes: list[dict[str, Any]], policy: Policy, problems: list
     return "\n".join(lines)
 
 
+def policy_changes(base: Policy | None, head: Policy) -> list[str]:
+    """What a pull request changes in the policy, for a reviewer to see."""
+    if base is None:
+        return ["the policy file is new in this change"]
+    changes: list[str] = []
+    added = sorted(set(head.allow) - set(base.allow))
+    removed = sorted(set(base.allow) - set(head.allow))
+    shown = {a.lower(): a for a in head.allow_display + base.allow_display}
+    if added:
+        changes.append("licenses added to the allow list: " + ", ".join(shown[a] for a in added))
+    if removed:
+        changes.append("licenses removed from the allow list: " + ", ".join(shown[a] for a in removed))
+    for name in sorted(set(head.overrides) | set(base.overrides)):
+        before, after = base.overrides.get(name), head.overrides.get(name)
+        if before != after:
+            verb = "added" if before is None else "removed" if after is None else "changed"
+            changes.append(f"override {verb}: {name}"
+                           + (f" -> {after['license']} (version {after['version']})" if after else ""))
+    return changes
+
+
 def cmd_report(args: argparse.Namespace) -> int:
     policy = Policy.load(Path(args.policy))
+    changes: list[str] = []
+    if args.base_policy:
+        base_path = Path(args.base_policy)
+        has_base = base_path.is_file() and base_path.read_text(encoding="utf-8").strip()
+        changes = policy_changes(Policy.load(base_path) if has_base else None, policy)
     inputs = sorted(Path(args.inputs).rglob("*.json"))
     collections = [json.loads(p.read_text(encoding="utf-8")) for p in inputs]
     order = {scope: i for i, scope in enumerate(args.require_scope)}
@@ -735,12 +831,18 @@ def cmd_report(args: argparse.Namespace) -> int:
     commit = os.environ.get("LICENSE_SCAN_COMMIT") or os.environ.get("GITHUB_SHA", "local")
     when = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     markdown = render_markdown(scopes, policy, problems, commit, when)
+    if changes:
+        markdown += "\n".join(
+            ["## Policy changes in this pull request", "",
+             "This change edits the policy the scan enforces. Review these on their own merits:", ""]
+            + [f"- {c}" for c in changes] + [""])
     if args.markdown:
         Path(args.markdown).write_text(markdown, encoding="utf-8")
     if args.json:
         Path(args.json).write_text(
             json.dumps({"commit": commit, "generated": when, "allow": policy.allow_display,
-                        "problems": problems, "scopes": scopes}, indent=1) + "\n",
+                        "policy_changes": changes, "problems": problems, "scopes": scopes},
+                       indent=1) + "\n",
             encoding="utf-8",
         )
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -751,6 +853,8 @@ def cmd_report(args: argparse.Namespace) -> int:
     for scope in scopes:
         print(f"{scope['title']}: {len(scope['packages'])} packages, "
               f"{len(scope['problems'])} problems")
+    for change in changes:
+        print(f"::warning::License policy change: {change}")
     for problem in problems:
         print(f"::error::{problem}")
     return 1 if problems else 0
@@ -799,6 +903,8 @@ def build_parser() -> argparse.ArgumentParser:
     scope_args(collect)
     collect.add_argument("--lock", help="lock file that defines the scope (repo-relative)")
     collect.add_argument("--exclude-lock", help="lock file whose pins belong to another scope")
+    collect.add_argument("--allow-empty", action="store_true",
+                         help="the scope may legitimately contain no packages")
     collect.set_defaults(func=cmd_collect)
 
     npm = sub.add_parser("collect-npm", help="record license metadata of a node_modules tree")
@@ -812,6 +918,8 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("--repo", default=".", help="repository root, to read lock files")
     report.add_argument("--require-scope", action="append", default=[],
                         help="fail unless this scope has results (repeatable)")
+    report.add_argument("--base-policy",
+                        help="the policy file on the base branch; differences are reported")
     report.add_argument("--markdown")
     report.add_argument("--json")
     report.set_defaults(func=cmd_report)

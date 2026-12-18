@@ -60,12 +60,17 @@ jobs:
         run: |
           set -euo pipefail
           venv() {
+            local py
             python -m venv ".scan/$1"
             if [ -x ".scan/$1/bin/python" ]; then
-              echo ".scan/$1/bin/python"
+              py=".scan/$1/bin/python"
             else
-              echo ".scan/$1/Scripts/python"
+              py=".scan/$1/Scripts/python"
             fi
+            # Python 3.11 seeds new environments with setuptools. Remove it so
+            # that the only package present that a lock did not install is pip.
+            "$py" -m pip uninstall --quiet --disable-pip-version-check -y setuptools >&2
+            echo "$py"
           }
           scan_lock() {  # scan_lock <scope> <lock file> <title>
             local py
@@ -84,10 +89,16 @@ jobs:
           py="$(venv extras)"
           "$py" -m pip install --quiet --disable-pip-version-check --require-hashes -r requirements.lock
           "$py" scripts/license_scan.py extras --skip dev > .scan/extras.txt
-          "$py" -m pip install --quiet --disable-pip-version-check --only-binary=:all: -r .scan/extras.txt
+          if [ -s .scan/extras.txt ]; then
+            "$py" -m pip install --quiet --disable-pip-version-check --only-binary=:all: -r .scan/extras.txt
+          fi
+          # A package counts toward this scope unless the runtime lock pins it
+          # at the version installed; the report fails if installing the
+          # extras replaced a locked version.
           "$py" scripts/license_scan.py collect --scope extras \
             --title "Optional extras: safety, all (not locked)" \
-            --exclude-lock requirements.lock --out ".scan/out/extras-${RUNNER_OS}.json"
+            --exclude-lock requirements.lock --allow-empty \
+            --out ".scan/out/extras-${RUNNER_OS}.json"
       # The TypeScript plugin asks users to run `npm install` in its runner
       # directory; no lock file is committed, so resolve it the way a user
       # would. --ignore-scripts: nothing from the packages is executed.
@@ -111,10 +122,10 @@ jobs:
   scan:
     name: scan
     needs: collect
-    # Always run and fail explicitly when collection failed. A job skipped
-    # because a job it needs failed is reported as "skipped", which a required
-    # status check treats as passing.
-    if: ${{ !cancelled() }}
+    # Always run, and fail explicitly when collection failed or was
+    # cancelled. A job skipped because a job it needs did not succeed is
+    # reported as "skipped", which a required status check treats as passing.
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
       - name: Stop if collection failed
@@ -130,6 +141,15 @@ jobs:
         with:
           pattern: license-collect-*
           path: .scan/in
+      # The policy file is part of the change under review. Fetch the base
+      # branch's copy so the report can say what a pull request changes in it.
+      - name: Fetch the base branch's policy
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --quiet --no-tags --depth=1 origin "$BASE_REF"
+          git show FETCH_HEAD:.github/license-policy.toml > .scan/base-policy.toml 2>/dev/null || : > .scan/base-policy.toml
       # Fails on a license that is not on the allow list, on a package whose
       # license cannot be determined, on a lock pin that no platform
       # installed, and on a scope that produced no results. The report is
@@ -139,7 +159,9 @@ jobs:
           LICENSE_SCAN_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           mkdir -p license-report
-          python scripts/license_scan.py report \
+          BASE_POLICY=()
+          if [ -f .scan/base-policy.toml ]; then BASE_POLICY=(--base-policy .scan/base-policy.toml); fi
+          python scripts/license_scan.py report "${BASE_POLICY[@]}" \
             --policy .github/license-policy.toml --inputs .scan/in \
             --require-scope runtime --require-scope extras --require-scope npm \
             --require-scope dev --require-scope tools \
@@ -161,8 +183,14 @@ jobs:
         with:
           python-version: "3.11"
       # One allow list for both jobs: read it from the policy file.
+      # Assign first: a failure inside $(...) on an echo line would not fail
+      # the step, and the action would then run with no list at all.
       - id: policy
-        run: echo "allow=$(python scripts/license_scan.py allow-list --policy .github/license-policy.toml)" >> "$GITHUB_OUTPUT"
+        run: |
+          set -euo pipefail
+          ALLOW="$(python scripts/license_scan.py allow-list --policy .github/license-policy.toml)"
+          test -n "$ALLOW"
+          echo "allow=${ALLOW}" >> "$GITHUB_OUTPUT"
       - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec  # v5.0.1
         with:
           allow-licenses: ${{ steps.policy.outputs.allow }}

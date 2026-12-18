@@ -18,6 +18,7 @@ POLICY = ls.Policy(
     allow=["MIT", "Apache-2.0", "BSD-3-Clause", "MPL-2.0"],
     overrides={
         "Vague_Pkg": {
+            "version": "1.0",
             "declared": "BSD License",
             "license": "BSD-3-Clause",
             "reason": "read the license file",
@@ -56,10 +57,15 @@ def test_parse_lock_reads_pins_markers_and_normalises_names():
         "    # via osojicode\n"
     )
     assert ls.parse_lock(text) == {
-        "typing-extensions": "4.16.0",
-        "colorama": "0.4.6",
-        "click": "8.4.2",
+        ("typing-extensions", "4.16.0"),
+        ("colorama", "0.4.6"),
+        ("click", "8.4.2"),
     }
+
+
+def test_parse_lock_keeps_both_versions_of_a_name_pinned_twice():
+    text = "foo==1.0 ; python_version >= '3.12'\nfoo==2.0 ; python_version < '3.12'\n"
+    assert ls.parse_lock(text) == {("foo", "1.0"), ("foo", "2.0")}
 
 
 # --- SPDX expressions -----------------------------------------------------
@@ -77,11 +83,19 @@ def test_parse_lock_reads_pins_markers_and_normalises_names():
         ("(MIT OR GPL-2.0-only) AND Apache-2.0", True),
         ("(MIT AND GPL-2.0-only) OR LGPL-3.0-only", False),
         ("GPL-3.0-or-later WITH GCC-exception-3.1", False),
+        ("MIT WITH Made-Up-exception", False),  # an exception must be allowed by name
         ("Apache-2.0+", True),
+        ("GPL-3.0+", False),
     ],
 )
 def test_is_allowed(expression, allowed):
     assert ls.is_allowed(ls.parse_expression(expression), POLICY.allow) is allowed
+
+
+def test_with_exception_is_allowed_only_when_listed_in_full():
+    allow = frozenset({"apache-2.0 with llvm-exception"})
+    assert ls.is_allowed(ls.parse_expression("Apache-2.0 WITH LLVM-exception"), allow)
+    assert not ls.is_allowed(ls.parse_expression("Apache-2.0"), allow)
 
 
 @pytest.mark.parametrize("bad", ["", "MIT OR", "(MIT", "MIT)", "AND MIT", "MIT WITH", "MIT / BSD"])
@@ -124,13 +138,17 @@ def test_field_or_expression_beats_and_of_classifiers():
     assert result["expression"] == "MIT OR Apache-2.0"
 
 
-def test_classifier_used_when_field_is_full_license_text():
+def test_classifier_resolves_when_there_is_no_license_field():
+    for field in (None, "", "UNKNOWN"):
+        result = ls.resolve(
+            pkg(license=field, classifiers=["License :: OSI Approved :: MIT License"]), POLICY)
+        assert (result["status"], result["source"]) == ("allowed", "classifier")
+
+
+def test_family_classifier_is_accepted_beside_a_specific_field():
     result = ls.resolve(
-        pkg(license="Permission is hereby granted...\n" * 5,
-            classifiers=["License :: OSI Approved :: MIT License"]),
-        POLICY,
-    )
-    assert (result["status"], result["source"]) == ("allowed", "classifier")
+        pkg(license="BSD-3-Clause", classifiers=["License :: OSI Approved :: BSD License"]), POLICY)
+    assert (result["status"], result["expression"]) == ("allowed", "BSD-3-Clause")
 
 
 def test_several_classifiers_are_read_as_and():
@@ -152,6 +170,20 @@ def test_several_classifiers_are_read_as_and():
         {"license": "see LICENSE file"},
         {"classifiers": ["License :: Other/Proprietary License"]},
         {"license_expression": "MIT OR"},
+        # A clear statement never outvotes an unclear or conflicting one.
+        {"license": "MIT",
+         "classifiers": ["License :: OSI Approved :: GNU General Public License v3 (GPLv3)"]},
+        {"license": "GPL", "classifiers": ["License :: OSI Approved :: MIT License"]},
+        {"license": "Proprietary", "classifiers": ["License :: OSI Approved :: MIT License"]},
+        {"license": "Dual MIT/GPL", "classifiers": ["License :: OSI Approved :: MIT License"]},
+        {"license": "GNU GENERAL PUBLIC LICENSE\nVersion 3\n",
+         "classifiers": ["License :: OSI Approved :: MIT License"]},
+        {"license": "x" * 500, "classifiers": ["License :: OSI Approved :: MIT License"]},
+        {"classifiers": ["License :: OSI Approved :: MIT License",
+                         "License :: Other/Proprietary License"]},
+        {"license": "MIT", "classifiers": ["License :: OSI Approved :: MIT License",
+                                           "License :: OSI Approved :: Apache Software License"]},
+        {"license": "MIT", "classifiers": ["License :: OSI Approved :: BSD License"]},
     ],
 )
 def test_missing_or_vague_license_is_unknown(fields):
@@ -166,14 +198,40 @@ def test_known_but_disallowed_free_text_is_not_allowed_rather_than_unknown():
     assert result["status"] == "not-allowed"
 
 
-def test_override_applies_only_to_the_reviewed_statement():
+def test_override_fills_in_for_the_reviewed_version_and_statement_only():
     reviewed = pkg("vague-pkg", classifiers=["License :: OSI Approved :: BSD License"])
     result = ls.resolve(reviewed, POLICY)
     assert (result["status"], result["source"], result["expression"]) == (
         "allowed", "override", "BSD-3-Clause")
 
-    changed = pkg("vague-pkg", license_expression="GPL-3.0-only")
-    result = ls.resolve(changed, POLICY)
+    upgraded = pkg("vague-pkg", "2.0", classifiers=["License :: OSI Approved :: BSD License"])
+    result = ls.resolve(upgraded, POLICY)
+    assert result["status"] == "unknown"
+    assert "recorded for version 1.0" in result["detail"]
+
+    reworded = pkg("vague-pkg", license="BSD", classifiers=["License :: OSI Approved :: BSD License"])
+    result = ls.resolve(reworded, POLICY)
+    assert result["status"] == "unknown"
+    assert "different statement" in result["detail"]
+
+
+def test_override_is_bound_to_the_version_when_the_field_is_long_text():
+    relicensed = pkg("vague-pkg", license="GNU GENERAL PUBLIC LICENSE\nVersion 3\n",
+                     classifiers=["License :: OSI Approved :: BSD License"])
+    # The long field is not part of the short statement, so the statement
+    # still matches; the version is what the override is bound to.
+    assert ls.resolve(relicensed, POLICY)["source"] == "override"
+    relicensed["version"] = "1.1"
+    assert ls.resolve(relicensed, POLICY)["status"] == "unknown"
+
+
+def test_override_never_replaces_a_clearly_stated_license():
+    policy = ls.Policy(
+        allow=["MIT"],
+        overrides={"clear": {"version": "1.0", "declared": "GPL-3.0-only",
+                             "license": "MIT", "reason": "wishful"}},
+    )
+    result = ls.resolve(pkg("clear", license_expression="GPL-3.0-only"), policy)
     assert (result["status"], result["source"]) == ("not-allowed", "license-expression")
 
 
@@ -182,10 +240,10 @@ def test_override_applies_only_to_the_reviewed_statement():
 
 def collection(scope: str, packages: list[dict], *, platform: str = "Linux",
                lock: str | None = None, exclude_lock: str | None = None,
-               ecosystem: str = "pypi") -> dict:
+               ecosystem: str = "pypi", allow_empty: bool = False) -> dict:
     return {"scope": scope, "title": scope.title(), "ecosystem": ecosystem, "lock": lock,
-            "exclude_lock": exclude_lock, "platform": platform, "python": "3.11.0",
-            "packages": packages}
+            "exclude_lock": exclude_lock, "allow_empty": allow_empty, "platform": platform,
+            "python": "3.11.0", "packages": packages}
 
 
 def test_scope_merges_platforms_and_covers_every_pin(temp_dir):
@@ -218,8 +276,43 @@ def test_scope_reports_unscanned_pin_wrong_version_and_unpinned_package(temp_dir
     text = "\n".join(scope["problems"])
     assert "not scanned: colorama==0.4.6" in text
     assert "not scanned: idna==3.18" in text
+    assert "a version req.lock does not pin: idna 3.17" in text
     assert "not pinned in req.lock: stray 1.0" in text
     assert scope["pins_covered"] == 1
+
+
+def test_scope_reports_the_unscanned_half_of_a_name_pinned_twice(temp_dir):
+    (temp_dir / "req.lock").write_text("foo==1.0\nfoo==2.0\n", encoding="utf-8")
+    linux = collection("runtime", [pkg("foo", "2.0", license_expression="MIT")], lock="req.lock")
+    (scope,) = ls.build_scopes([linux], temp_dir, POLICY)
+    assert scope["problems"] == ["pinned in req.lock but not scanned: foo==1.0"]
+    assert (scope["pins"], scope["pins_covered"]) == (2, 1)
+
+
+def test_installer_is_part_of_a_scope_only_when_the_lock_pins_it(temp_dir):
+    (temp_dir / "tools.lock").write_text("pip==26.2.1\n", encoding="utf-8")
+    (temp_dir / "plain.lock").write_text("click==8.4.2\n", encoding="utf-8")
+    pinned = collection("tools", [pkg("pip", "26.2.1", license_expression="MIT")], lock="tools.lock")
+    seeded = collection("runtime", [pkg("click", "8.4.2", license_expression="MIT"),
+                                    pkg("pip", "24.0", license_expression="MIT"),
+                                    pkg("setuptools", "79.0.1", license_expression="MIT")],
+                        lock="plain.lock")
+    tools, runtime = ls.build_scopes([pinned, seeded], temp_dir, POLICY)
+    assert [p["name"] for p in tools["packages"]] == ["pip"] and tools["problems"] == []
+    assert [p["name"] for p in runtime["packages"]] == ["click"]
+    assert runtime["problems"] == ["installed but not pinned in plain.lock: setuptools 79.0.1 (Linux)"]
+
+
+def test_locked_scope_with_no_packages_fails_and_an_optional_one_may_be_empty(temp_dir):
+    (temp_dir / "req.lock").write_text("click==8.4.2\n", encoding="utf-8")
+    locked = collection("runtime", [], lock="req.lock")
+    nothing = collection("npm", [], ecosystem="npm")
+    optional = collection("extras", [pkg("click", "8.4.2", license_expression="MIT")],
+                          exclude_lock="req.lock", allow_empty=True)
+    runtime, npm, extras = ls.build_scopes([locked, nothing, optional], temp_dir, POLICY)
+    assert "no packages were scanned" in runtime["problems"]
+    assert npm["problems"] == ["no packages were scanned"]
+    assert extras["packages"] == [] and extras["problems"] == []
 
 
 def test_unlocked_scope_drops_packages_that_belong_to_the_excluded_lock(temp_dir):
@@ -231,9 +324,23 @@ def test_unlocked_scope_drops_packages_that_belong_to_the_excluded_lock(temp_dir
     (scope,) = ls.build_scopes([extras], temp_dir, POLICY)
     assert [p["name"] for p in scope["packages"]] == ["detect-secrets"]
     assert scope["pins"] is None
+    assert scope["problems"] == []
 
 
-def run_report(temp_dir: Path, collections: list[dict], required: list[str]) -> tuple[int, str, dict]:
+def test_unlocked_scope_keeps_and_reports_a_locked_package_it_replaced(temp_dir):
+    (temp_dir / "req.lock").write_text("requests==2.33.1\n", encoding="utf-8")
+    extras = collection("extras", [pkg("requests", "3.0", license_expression="GPL-3.0-only"),
+                                   pkg("setuptools", "80.0", license_expression="MIT")],
+                        exclude_lock="req.lock")
+    (scope,) = ls.build_scopes([extras], temp_dir, POLICY)
+    assert [p["name"] for p in scope["packages"]] == ["requests", "setuptools"]
+    text = "\n".join(scope["problems"])
+    assert "changed a package pinned in req.lock: requests 3.0" in text
+    assert "requests 3.0: not-allowed" in text
+
+
+def run_report(temp_dir: Path, collections: list[dict], required: list[str],
+               base_policy: str | None = None) -> tuple[int, str, dict]:
     inputs = temp_dir / "inputs"
     inputs.mkdir()
     for index, item in enumerate(collections):
@@ -241,8 +348,8 @@ def run_report(temp_dir: Path, collections: list[dict], required: list[str]) -> 
     policy = temp_dir / "policy.toml"
     policy.write_text(
         'allow = ["MIT", "MPL-2.0"]\n'
-        '[overrides.vague]\ndeclared = "BSD License"\nlicense = "MIT"\nreason = "r"\n'
-        '[overrides.gone]\ndeclared = "x"\nlicense = "MIT"\nreason = "r"\n'
+        '[overrides.vague]\nversion = "1.0"\ndeclared = "BSD License"\nlicense = "MIT"\nreason = "r"\n'
+        '[overrides.gone]\nversion = "1.0"\ndeclared = "x"\nlicense = "MIT"\nreason = "r"\n'
         '[notes]\nbundler = "bundles a compiler"\n',
         encoding="utf-8",
     )
@@ -250,6 +357,9 @@ def run_report(temp_dir: Path, collections: list[dict], required: list[str]) -> 
             "--markdown", str(temp_dir / "out.md"), "--json", str(temp_dir / "out.json")]
     for scope in required:
         argv += ["--require-scope", scope]
+    if base_policy is not None:
+        (temp_dir / "base.toml").write_text(base_policy, encoding="utf-8")
+        argv += ["--base-policy", str(temp_dir / "base.toml")]
     code = ls.main(argv)
     return (code, (temp_dir / "out.md").read_text(encoding="utf-8"),
             json.loads((temp_dir / "out.json").read_text(encoding="utf-8")))
@@ -300,6 +410,32 @@ def test_report_fails_when_a_required_scope_has_no_results(temp_dir, monkeypatch
         ["npm", "runtime"])
     assert code == 1
     assert any("'runtime' produced no scan results" in p for p in data["problems"])
+
+
+def test_report_lists_what_a_pull_request_changes_in_the_policy(temp_dir, monkeypatch, capsys):
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    base = ('allow = ["MIT", "ISC"]\n'
+            '[overrides.vague]\nversion = "0.9"\ndeclared = "BSD License"\nlicense = "MIT"\nreason = "r"\n')
+    code, markdown, data = run_report(
+        temp_dir, [collection("npm", [pkg("ok", license_expression="MIT")], ecosystem="npm")],
+        ["npm"], base_policy=base)
+    assert code == 0  # a policy change is shown, not refused
+    assert data["policy_changes"] == [
+        "licenses added to the allow list: MPL-2.0",
+        "licenses removed from the allow list: ISC",
+        "override added: gone -> MIT (version 1.0)",
+        "override changed: vague -> MIT (version 1.0)",
+    ]
+    assert "## Policy changes in this pull request" in markdown
+    assert "::warning::License policy change: licenses added to the allow list: MPL-2.0" in capsys.readouterr().out
+
+
+def test_report_says_when_the_policy_file_is_new(temp_dir, monkeypatch):
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    _, _, data = run_report(
+        temp_dir, [collection("npm", [pkg("ok", license_expression="MIT")], ecosystem="npm")],
+        ["npm"], base_policy="")
+    assert data["policy_changes"] == ["the policy file is new in this change"]
 
 
 def test_report_appends_to_the_actions_step_summary(temp_dir, monkeypatch):
@@ -375,7 +511,7 @@ def test_npm_tree_walk_finds_scoped_and_nested_packages(temp_dir):
     assert packages["top"]["binaries"] == ["build/addon.node"]
     assert packages["top"]["license_files"] == ["LICENSE"]
     assert packages["@scope/pkg"]["license_expression"] == "ISC"
-    assert packages["nested"]["license_expression"] == "MIT OR Apache-2.0"
+    assert packages["nested"]["license_expression"] == "MIT AND Apache-2.0"
     assert packages["nolicense"]["license_expression"] is None
 
 
@@ -400,9 +536,19 @@ def test_committed_policy_loads_and_every_override_is_allowed():
         assert entry["reason"].strip(), name
 
 
-def test_policy_rejects_an_override_without_a_reason(temp_dir):
+@pytest.mark.parametrize(
+    "text",
+    [
+        'allow = []\n',
+        'allow = [""]\n',
+        'allow = "MIT"\n',
+        # an override must say what was read, for which version, and why
+        'allow = ["MIT"]\n[overrides.x]\nversion = "1"\ndeclared = "BSD"\nlicense = "MIT"\n',
+        'allow = ["MIT"]\n[overrides.x]\ndeclared = "BSD"\nlicense = "MIT"\nreason = "r"\n',
+    ],
+)
+def test_policy_rejects_an_empty_allow_list_and_incomplete_overrides(temp_dir, text):
     path = temp_dir / "policy.toml"
-    path.write_text('allow = ["MIT"]\n[overrides.x]\ndeclared = "BSD"\nlicense = "MIT"\n',
-                    encoding="utf-8")
+    path.write_text(text, encoding="utf-8")
     with pytest.raises(SystemExit):
         ls.Policy.load(path)

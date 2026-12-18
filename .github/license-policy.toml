@@ -37,25 +37,31 @@ allow = [
 # file because the package metadata does not name one precisely.
 #
 #   [overrides.<package-name>]
-#   declared = "<the exact metadata statement that was reviewed>"
+#   version  = "<the version whose license file was read>"
+#   declared = "<the metadata statement that version makes, as the report shows it>"
 #   license  = "<SPDX expression>"
 #   reason   = "<what was read, and when>"
 #
-# An override applies only while the package still declares exactly
-# `declared`. If a new version changes its statement, the override stops
-# applying and the new statement is evaluated on its own.
+# An override is used only when the package's own metadata does not resolve
+# to a license, and only for that exact version and statement. It never
+# replaces a license a package states clearly. When the package is upgraded
+# the scan fails until someone reads the new version's license file and
+# updates the entry.
 
 [overrides.colorama]
+version = "0.4.6"
 declared = "BSD License"
 license = "BSD-3-Clause"
 reason = "LICENSE.txt in colorama 0.4.6 is the three-clause BSD text (read 2026-12-18)."
 
 [overrides.pyasn1-modules]
+version = "0.4.2"
 declared = "BSD; BSD License"
 license = "BSD-2-Clause"
 reason = "LICENSE.txt in pyasn1-modules 0.4.2 is the two-clause BSD text (read 2026-12-18)."
 
 [overrides.scipy]
+version = "1.17.1"
 declared = "BSD License"
 license = "BSD-3-Clause"
 reason = "LICENSE.txt in scipy 1.17.1 opens with the three-clause BSD text (read 2026-12-18)."
