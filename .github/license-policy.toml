@@ -1,0 +1,78 @@
+# License policy for osoji's dependencies.
+#
+# Read by scripts/license_scan.py (the full scan in
+# .github/workflows/license-scan.yml) and passed to GitHub's dependency
+# review action as its allow list.
+#
+# A dependency passes when its declared license can be satisfied using only
+# the identifiers below: for "A OR B" one side is enough, for "A AND B" both
+# are needed. Anything else fails the scan, including a package that declares
+# no license or only a vague one. Fix a failure by removing the dependency,
+# by adding a license here after reading its terms, or, where the metadata is
+# only vague, by recording what the license file says under [overrides].
+
+allow = [
+    # Permissive: use, modify and redistribute with attribution.
+    "Apache-2.0",
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "0BSD",
+    "Zlib",
+    "BlueOak-1.0.0",
+    "PSF-2.0",
+    "Python-2.0",
+    "Unlicense",
+    "CC0-1.0",
+    # File-level copyleft. Changes to the licensed files themselves must be
+    # shared; code that merely uses the library is unaffected. osoji uses
+    # these packages unmodified and does not bundle them: users install them
+    # from PyPI.
+    "MPL-2.0",
+]
+
+# Overrides record a license that a person read from the package's license
+# file because the package metadata does not name one precisely.
+#
+#   [overrides.<package-name>]
+#   version  = "<the version whose license file was read>"
+#   declared = "<the metadata statement that version makes, as the report shows it>"
+#   license  = "<SPDX expression>"
+#   reason   = "<what was read, and when>"
+#
+# An override is used only when the package's own metadata does not resolve
+# to a license, and only for that exact version and statement. It never
+# replaces a license a package states clearly. When the package is upgraded
+# the scan fails until someone reads the new version's license file and
+# updates the entry.
+
+[overrides.colorama]
+version = "0.4.6"
+declared = "BSD License"
+license = "BSD-3-Clause"
+reason = "LICENSE.txt in colorama 0.4.6 is the three-clause BSD text (read 2026-12-18)."
+
+[overrides.pyasn1-modules]
+version = "0.4.2"
+declared = "BSD; BSD License"
+license = "BSD-2-Clause"
+reason = "LICENSE.txt in pyasn1-modules 0.4.2 is the two-clause BSD text (read 2026-12-18)."
+
+[overrides.scipy]
+version = "1.17.1"
+declared = "BSD License"
+license = "BSD-3-Clause"
+reason = "LICENSE.txt in scipy 1.17.1 opens with the three-clause BSD text (read 2026-12-18)."
+
+# Notes record what a person found inside a package that its own license
+# statement does not cover: a bundled binary, a statically linked library, a
+# vendored copy of another project. They are shown in the report and do not
+# change whether the package passes.
+[notes]
+scipy = "Development only. Its license file lists bundled OpenBLAS (BSD-3-Clause), LAPACK (BSD-3-Clause-Open-MPI), the GCC runtime library libgfortran (GPL-3.0-or-later WITH GCC-exception-3.1) and, on Linux, libquadmath (LGPL-2.1-or-later)."
+numpy = "Development only, required by scipy. Its wheels carry the same libraries by file name (OpenBLAS, libgfortran, and libquadmath on Linux); the Windows wheel also carries a Microsoft C++ runtime DLL."
+claude-agent-sdk = "Development only. The wheel includes the Claude Code command-line program, which is proprietary Anthropic software under Anthropic's own terms and is not covered by the SDK's MIT license."
+cryptography = "The project documents that its published wheels statically link OpenSSL (Apache-2.0)."
+"@ts-morph/common" = "Ships a copy of the TypeScript compiler (Apache-2.0, Microsoft) as dist/typescript.js."
