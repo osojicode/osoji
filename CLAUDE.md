@@ -55,9 +55,11 @@ between machines and omit pins that older supported Pythons need.
 The `License Scan` workflow checks the license of every locked dependency
 against the allow list in `.github/license-policy.toml` (logic in
 `scripts/license_scan.py`). A new dependency whose license is not on the list,
-or whose metadata names no specific license, fails the scan. Adding a license
-to the allow list is the project owner's decision; recording what a license
-file says for a package with vague metadata (`[overrides]`) is not.
+or whose metadata names no specific license, fails the scan, and the
+`license-scan` job is a required status check, so the pull request cannot
+merge. Adding a license to the allow list is the project owner's decision;
+recording what a license file says for a package with vague metadata
+(`[overrides]`) is not.
 
 See `SUPPLY-CHAIN-SECURITY.md` for the full governance model and threat model.
 
