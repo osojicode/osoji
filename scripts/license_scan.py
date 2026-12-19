@@ -70,13 +70,13 @@ def parse_lock(text: str) -> set[tuple[str, str]]:
     return pins
 
 
-def parse_npm_lock(text: str) -> tuple[set[tuple[str, str]], dict[tuple[str, str], str | None]]:
+def parse_npm_lock(text: str) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
     """Return the ``(name, version)`` pins of a ``package-lock.json``.
 
-    The set holds the pins every full install has. The mapping holds the
-    optional ones, which npm skips on a platform they do not support, with
-    the license the lock records for each: a pin that was not installed is
-    still checked, from the lock's own record.
+    The first set holds every pin. The second names the optional ones, which
+    npm skips on a platform they do not support. An optional pin is still a
+    pin: its license is read from the installed package, never from what the
+    lock says about it, so it has to be installed on some scanned platform.
 
     Only what is installed under ``node_modules`` is a pin. Other entries
     are the project's own directories (the root, workspaces, ``file:``
@@ -87,8 +87,9 @@ def parse_npm_lock(text: str) -> tuple[set[tuple[str, str]], dict[tuple[str, str
     packages = data.get("packages")
     if not isinstance(packages, dict):
         raise SystemExit("package-lock.json has no 'packages' table (lockfileVersion 2 or later is needed)")
-    required: set[tuple[str, str]] = set()
-    optional: dict[tuple[str, str], str | None] = {}
+    pins: set[tuple[str, str]] = set()
+    optional: set[tuple[str, str]] = set()
+    always: set[tuple[str, str]] = set()
     for key, entry in packages.items():
         if "node_modules/" not in key:
             continue
@@ -100,12 +101,9 @@ def parse_npm_lock(text: str) -> tuple[set[tuple[str, str]], dict[tuple[str, str
             name, version = entry.get("name") or installed_name, entry.get("version")
         if version is None:
             continue  # the installed side cannot describe a package with no version either
-        if entry.get("optional"):
-            declared = entry.get("license")
-            optional[(name, version)] = declared if isinstance(declared, str) else None
-        else:
-            required.add((name, version))
-    return required, {pin: lic for pin, lic in optional.items() if pin not in required}
+        pins.add((name, version))
+        (optional if entry.get("optional") else always).add((name, version))
+    return pins, optional - always
 
 
 # ---------------------------------------------------------------------------
@@ -641,7 +639,7 @@ def build_scopes(collections: list[dict[str, Any]], repo: Path, policy: Policy) 
     for scope_id, parts in by_scope.items():
         first = parts[0]
         pins: set[tuple[str, str]] | None = None
-        optional_pins: dict[tuple[str, str], str | None] = {}
+        optional_pins: set[tuple[str, str]] = set()
         if first.get("lock"):
             lock_text = (repo / first["lock"]).read_text(encoding="utf-8")
             if first["ecosystem"] == "npm":
@@ -680,17 +678,6 @@ def build_scopes(collections: list[dict[str, Any]], repo: Path, policy: Policy) 
                 for key in ("binaries", "vendored_libraries"):
                     entry[key] = sorted(set(entry[key]) | set(package[key]))
 
-        # An optional pin that no platform installed is checked from the
-        # license the lock records for it, so every pin is accounted for.
-        for (name, version), declared in optional_pins.items():
-            if (name, version) not in merged:
-                merged[(name, version)] = {
-                    "name": name, "version": version, "license_expression": declared,
-                    "license": None, "classifiers": [], "license_files": [],
-                    "binaries": [], "vendored_libraries": [],
-                    "platforms": ["not installed: read from the lock file"],
-                }
-
         packages = []
         for key in sorted(merged):
             package = merged[key]
@@ -701,10 +688,16 @@ def build_scopes(collections: list[dict[str, Any]], repo: Path, policy: Policy) 
         covered = None
         if pins is not None:
             scanned = {(p["name"], p["version"]) for p in packages}
-            pins |= set(optional_pins)
             missing = sorted(f"{n}=={v}" for n, v in pins - scanned)
             covered = len(pins) - len(missing)
             problems += [f"pinned in {first['lock']} but not scanned: {m}" for m in missing]
+            skipped = sorted(f"{n}=={v}" for n, v in (pins - scanned) & optional_pins)
+            if skipped:
+                problems.append(
+                    f"{len(skipped)} of the unscanned pins in {first['lock']} are optional "
+                    "packages that npm did not install on the scanned platforms; their licenses "
+                    "were not read: " + ", ".join(skipped)
+                )
             problems += [
                 f"installed at a version {first['lock']} does not pin: {p['name']} {p['version']}"
                 for p in packages if (p["name"], p["version"]) not in pins
