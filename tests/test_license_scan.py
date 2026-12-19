@@ -328,24 +328,53 @@ def test_parse_npm_lock_pins_everything_a_full_install_has():
     assert pins == {("dev-tool", "1.0.0"), ("dev-or-optional", "1.0.0"),
                     ("peer-dep", "1.0.0"), ("bundled", "1.0.0")}
     assert optional == set()
+    (problem,) = problems  # there is no entry for top
+    assert problem.startswith("node_modules/top/node_modules/bundled is marked as bundled but is not")
+
+    _, _, problems = ls.parse_npm_lock(npm_lock({
+        "node_modules/top": registry("top", "1.0.0"),
+        "node_modules/top/node_modules/bundled": {"version": "1.0.0", "inBundle": True},
+        # npm bundles some packages under another name.
+        "node_modules/top/node_modules/b-cjs": {"name": "b", "version": "2.0.0", "inBundle": True},
+        "node_modules/top/node_modules/@s/c": {"version": "3.0.0-rc.1", "inBundle": True},
+        "node_modules/top/node_modules/bundled/node_modules/deep": {"version": "1.0.0", "inBundle": True},
+        # A project's own bundled dependency keeps its registry address.
+        "node_modules/own": registry("own", "1.0.0", inBundle=True),
+    }))
     assert problems == []  # a bundled package has no address of its own
 
 
-def test_parse_npm_lock_counts_a_local_directory_through_its_link_only():
-    lock = json.dumps({"lockfileVersion": 3, "packages": {
-        "": {"name": "root", "version": "9.9.9"},
-        "packages/bar": {"version": "1.0.0"},
-        "node_modules/bar": {"resolved": "packages/bar", "link": True},
-        "vendor/renamed": {"name": "@acme/foo", "version": "2.0.0"},
-        "node_modules/@acme/foo": {"resolved": "vendor/renamed", "link": True},
-        "packages/unversioned": {"name": "unversioned"},
-        "node_modules/unversioned": {"resolved": "packages/unversioned", "link": True},
-        "node_modules/opt-link": {"resolved": "packages/bar", "link": True, "optional": True},
-    }})
-    pins, optional, problems = ls.parse_npm_lock(lock)
-    assert pins == {("bar", "1.0.0"), ("@acme/foo", "2.0.0")}
-    assert optional == set()  # bar is also installed through a link that is not optional
-    assert problems == []
+@pytest.mark.parametrize("key, entry", [
+    # Not nested: nothing bundles it.
+    ("node_modules/loose", {"version": "1.0.0", "inBundle": True}),
+    # Nested under the project itself, or under a link to a local directory.
+    ("/node_modules/b", {"version": "1.0.0", "inBundle": True}),
+    ("packages/local/node_modules/b", {"version": "1.0.0", "inBundle": True}),
+    ("node_modules/linked/node_modules/b", {"version": "1.0.0", "inBundle": True}),
+    # Not a version number: npm would fetch from there.
+    ("node_modules/top/node_modules/b", {"version": "file:evil.tgz", "inBundle": True}),
+    ("node_modules/top/node_modules/b", {"version": "https://example.org/b.tgz", "inBundle": True}),
+    ("node_modules/top/node_modules/b", {"version": "github:someone/b", "inBundle": True}),
+])
+def test_parse_npm_lock_does_not_take_bundled_on_trust(key, entry):
+    _, _, problems = ls.parse_npm_lock(npm_lock({
+        "node_modules/top": registry("top", "1.0.0"),
+        "packages/local": {"version": "1.0.0"},
+        "node_modules/linked": {"resolved": "packages/local", "link": True},
+        key: entry,
+    }))
+    (problem,) = problems
+    assert problem.startswith(f"{key} is marked as bundled but is not a plain entry")
+
+
+def test_parse_npm_lock_holds_a_bundled_entry_with_an_address_to_the_registry_rule():
+    _, _, problems = ls.parse_npm_lock(npm_lock({
+        "node_modules/top": registry("top", "1.0.0"),
+        "node_modules/top/node_modules/b": {"version": "1.0.0", "inBundle": True,
+                                            "resolved": "https://example.org/b.tgz"},
+    }))
+    (problem,) = problems
+    assert "node_modules/top/node_modules/b is not resolved from the npm registry as b 1.0.0" in problem
 
 
 @pytest.mark.parametrize("entry, expected", [
@@ -704,6 +733,52 @@ def test_npm_tree_walk_finds_scoped_and_nested_packages(temp_dir):
     assert packages["@scope/pkg"]["license_expression"] == "ISC"
     assert packages["nested"]["license_expression"] == "MIT AND Apache-2.0"
     assert packages["nolicense"]["license_expression"] is None
+
+
+def test_npm_copies_with_one_name_and_version_cannot_hide_each_other(temp_dir):
+    def tree(name: str, licenses: list[str | None]) -> Path:
+        root = temp_dir / name
+        for index, license_value in enumerate(licenses):
+            directory = root / "node_modules" / ("dup" if index == 0 else f"host{index}/node_modules/dup")
+            directory.mkdir(parents=True)
+            manifest = {"name": "dup", "version": "1.0.0"}
+            if license_value:
+                manifest["license"] = license_value
+            (directory / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
+            if index:
+                (directory.parent.parent / "package.json").write_text(
+                    json.dumps({"name": f"host{index}", "version": "1.0.0", "license": "MIT"}),
+                    encoding="utf-8")
+        return root
+
+    def dup(name: str, licenses: list[str | None]) -> dict:
+        (package,) = [p for p in ls.iter_npm_packages(tree(name, licenses)) if p["name"] == "dup"]
+        return package
+
+    assert dup("same", ["MIT", "MIT", "MIT"])["license_expression"] == "MIT"
+
+    # Every policy here allows MIT; none of these may come out allowed.
+    permissive = ls.Policy(allow=["MIT", "GPL-3.0-only"], overrides={
+        "dup": {"version": "1.0.0", "declared": "", "license": "MIT", "reason": "filled in"}})
+    cases = {
+        "differ": ["MIT", "GPL-3.0-only"],
+        "differ-reversed": ["GPL-3.0-only", "MIT"],
+        "compound": ["GPL-3.0-only", "GPL-3.0-only OR MIT"],
+        "unparseable": ["GPL-3.0-only", "MIT) OR (MIT"],
+        "unparseable-reversed": ["MIT) OR (MIT", "GPL-3.0-only"],
+        "missing-second": ["MIT", None],
+        "missing-first": [None, "MIT"],
+        "three": ["MIT", "MIT", "GPL-3.0-only"],
+        "three-conflict-first": ["MIT", "GPL-3.0-only", "MIT"],
+    }
+    for name, licenses in cases.items():
+        package = dup(name, licenses)
+        for policy in (POLICY, permissive):
+            result = ls.resolve(package, policy)
+            assert result["status"] == "unknown", (name, result)
+            assert "declare different licenses" in result["detail"], (name, result)
+        for license_value in licenses:
+            assert repr(license_value) in package["license_expression"], (name, package)
 
 
 # --- workflow helpers and the committed policy ----------------------------

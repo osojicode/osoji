@@ -71,6 +71,7 @@ def parse_lock(text: str) -> set[tuple[str, str]]:
 
 
 _NPM_REGISTRY = "https://registry.npmjs.org/"
+_PLAIN_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?$")
 
 
 def parse_npm_lock(text: str) -> tuple[set[tuple[str, str]], set[tuple[str, str]], list[str]]:
@@ -93,6 +94,12 @@ def parse_npm_lock(text: str) -> tuple[set[tuple[str, str]], set[tuple[str, str]
     registry at exactly that name and version, with a hash. Anything else
     (another registry, a git or tarball address, a name that does not match
     the address) is returned as a problem.
+
+    A bundled package has no address of its own: it arrives inside the
+    tarball of the package that bundles it. An entry is accepted without an
+    address only as that: marked as bundled, nested directly under an
+    installed package's entry, at a plain version number. npm reads any
+    other kind of version (a file, an address) as a place to fetch from.
     """
     data = json.loads(text)
     packages = data.get("packages")
@@ -119,9 +126,18 @@ def parse_npm_lock(text: str) -> tuple[set[tuple[str, str]], set[tuple[str, str]
             if version is None:
                 problems.append(f"{key} has no version in the lock file")
                 continue
-            # A bundled package has no address of its own: it arrives inside
-            # the package that bundles it.
-            if not entry.get("inBundle"):
+            if entry.get("inBundle") and "resolved" not in entry:
+                parent_key = key[: -len("/node_modules/" + installed_name)]
+                parent = packages.get(parent_key)
+                if (not key.endswith("/node_modules/" + installed_name)
+                        or "node_modules/" not in parent_key
+                        or not isinstance(parent, dict) or parent.get("link")
+                        or not _PLAIN_VERSION_RE.match(str(version))):
+                    problems.append(
+                        f"{key} is marked as bundled but is not a plain entry inside an "
+                        "installed package (it must be nested under that package's entry, "
+                        "at a plain version number)")
+            else:
                 expected = f"{_NPM_REGISTRY}{name}/-/{name.rsplit('/', 1)[-1]}-{version}.tgz"
                 if entry.get("resolved") != expected:
                     problems.append(
@@ -395,6 +411,9 @@ def _resolve_own_metadata(package: dict[str, Any], allow: frozenset[str]) -> tup
     a clear statement never outvotes an unclear or conflicting one.
     """
     expression = package.get("license_expression")
+    if expression and expression.startswith("conflicting copies: "):
+        return None, "", ("installed copies of this name and version declare different "
+                          f"licenses ({expression[len('conflicting copies: '):]})")
     if expression:
         # PEP 639: License-Expression is the authoritative statement.
         try:
@@ -453,6 +472,8 @@ def resolve(package: dict[str, Any], policy: "Policy") -> dict[str, Any]:
     # replaces a license the package states clearly, and it holds only for the
     # version and the statement that were reviewed.
     override = policy.overrides.get(normalize_name(package["name"]))
+    if (package.get("license_expression") or "").startswith("conflicting copies: "):
+        override = None  # a disagreement between copies is not vague metadata
     if tree is None and override is not None:
         if override["version"] != package["version"]:
             detail += (f"; the override in the policy file was recorded for version "
@@ -603,6 +624,29 @@ def describe_npm_package(directory: Path) -> dict[str, Any] | None:
     }
 
 
+# Marks a record built from installed copies that disagree about their license.
+_CONFLICTING_COPIES = "conflicting copies: "
+
+
+def _merge_npm_copies(first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any]:
+    """One record for two installed copies with the same name and version.
+
+    Copies of one registry package are identical. If two copies declare
+    different licenses they are not the same package, and neither may stand
+    for the other. The record then carries a statement that names every
+    version of the claim and resolves to no license at all, so the scan
+    fails until someone looks.
+    """
+    merged = dict(first)
+    one, other = first["license_expression"], second["license_expression"]
+    if one != other:
+        earlier = one[len(_CONFLICTING_COPIES):] if (one or "").startswith(_CONFLICTING_COPIES) else repr(one)
+        merged["license_expression"] = f"{_CONFLICTING_COPIES}{earlier} | {other!r}"
+    for field in ("license_files", "binaries"):
+        merged[field] = sorted(set(first[field]) | set(second[field]))
+    return merged
+
+
 def iter_npm_packages(root: Path) -> list[dict[str, Any]]:
     """Every package under ``root/node_modules``, nested copies included."""
     found: dict[tuple[str, str], dict[str, Any]] = {}
@@ -620,7 +664,8 @@ def iter_npm_packages(root: Path) -> list[dict[str, Any]]:
                     continue
                 package = describe_npm_package(candidate)
                 if package:
-                    found[(package["name"], package["version"])] = package
+                    key = (package["name"], package["version"])
+                    found[key] = _merge_npm_copies(found[key], package) if key in found else package
                 pending.append(candidate / "node_modules")
     return [found[key] for key in sorted(found)]
 
