@@ -289,36 +289,46 @@ def test_scope_reports_the_unscanned_half_of_a_name_pinned_twice(temp_dir):
     assert (scope["pins"], scope["pins_covered"]) == (2, 1)
 
 
+def registry(name: str, version: str, **fields) -> dict:
+    """A lock entry for a package that comes from the npm registry."""
+    return {"version": version, "integrity": "sha512-AAAA",
+            "resolved": f"https://registry.npmjs.org/{name}/-/{name.split('/')[-1]}-{version}.tgz",
+            **fields}
+
+
 def npm_lock(packages: dict[str, dict]) -> str:
     return json.dumps({"lockfileVersion": 3, "packages": {"": {"name": "root"}, **packages}})
 
 
 def test_parse_npm_lock_reads_nested_scoped_aliased_and_optional_entries():
-    required, optional = ls.parse_npm_lock(npm_lock({
-        "node_modules/top": {"version": "1.0.0"},
-        "node_modules/@scope/pkg": {"version": "2.0.0"},
-        "node_modules/top/node_modules/nested": {"version": "0.1.0"},
-        "node_modules/alias": {"name": "real-name", "version": "3.0.0"},
-        "node_modules/native-win": {"version": "4.0.0", "optional": True, "license": "MIT"},
-        "node_modules/native-mac": {"version": "4.0.0", "optional": True},
-        "node_modules/both-ways": {"version": "5.0.0"},
-        "node_modules/top/node_modules/both-ways": {"version": "5.0.0", "optional": True},
+    pins, optional, problems = ls.parse_npm_lock(npm_lock({
+        "node_modules/top": registry("top", "1.0.0"),
+        "node_modules/@scope/pkg": registry("@scope/pkg", "2.0.0"),
+        "node_modules/top/node_modules/nested": registry("nested", "0.1.0"),
+        "node_modules/alias": {**registry("real-name", "3.0.0"), "name": "real-name"},
+        "node_modules/native-win": registry("native-win", "4.0.0", optional=True),
+        "node_modules/native-mac": registry("native-mac", "4.0.0", optional=True),
+        "node_modules/both-ways": registry("both-ways", "5.0.0"),
+        "node_modules/top/node_modules/both-ways": registry("both-ways", "5.0.0", optional=True),
     }))
-    assert required == {("top", "1.0.0"), ("@scope/pkg", "2.0.0"), ("nested", "0.1.0"),
-                        ("real-name", "3.0.0"), ("both-ways", "5.0.0")}
-    assert optional == {("native-win", "4.0.0"): "MIT", ("native-mac", "4.0.0"): None}
+    assert problems == []
+    assert optional == {("native-win", "4.0.0"), ("native-mac", "4.0.0")}
+    assert pins - optional == {("top", "1.0.0"), ("@scope/pkg", "2.0.0"), ("nested", "0.1.0"),
+                               ("real-name", "3.0.0"), ("both-ways", "5.0.0")}
+    assert optional <= pins  # an optional pin is still a pin
 
 
-def test_parse_npm_lock_requires_everything_a_full_install_has():
-    required, optional = ls.parse_npm_lock(npm_lock({
-        "node_modules/dev-tool": {"version": "1.0.0", "dev": True},
-        "node_modules/dev-or-optional": {"version": "1.0.0", "devOptional": True},
-        "node_modules/peer-dep": {"version": "1.0.0", "peer": True},
+def test_parse_npm_lock_pins_everything_a_full_install_has():
+    pins, optional, problems = ls.parse_npm_lock(npm_lock({
+        "node_modules/dev-tool": registry("dev-tool", "1.0.0", dev=True),
+        "node_modules/dev-or-optional": registry("dev-or-optional", "1.0.0", devOptional=True),
+        "node_modules/peer-dep": registry("peer-dep", "1.0.0", peer=True),
         "node_modules/top/node_modules/bundled": {"version": "1.0.0", "inBundle": True},
     }))
-    assert required == {("dev-tool", "1.0.0"), ("dev-or-optional", "1.0.0"),
-                        ("peer-dep", "1.0.0"), ("bundled", "1.0.0")}
-    assert optional == {}
+    assert pins == {("dev-tool", "1.0.0"), ("dev-or-optional", "1.0.0"),
+                    ("peer-dep", "1.0.0"), ("bundled", "1.0.0")}
+    assert optional == set()
+    assert problems == []  # a bundled package has no address of its own
 
 
 def test_parse_npm_lock_counts_a_local_directory_through_its_link_only():
@@ -330,11 +340,37 @@ def test_parse_npm_lock_counts_a_local_directory_through_its_link_only():
         "node_modules/@acme/foo": {"resolved": "vendor/renamed", "link": True},
         "packages/unversioned": {"name": "unversioned"},
         "node_modules/unversioned": {"resolved": "packages/unversioned", "link": True},
-        "node_modules/no-version": {"resolved": "https://example.org/x.tgz"},
+        "node_modules/opt-link": {"resolved": "packages/bar", "link": True, "optional": True},
     }})
-    required, optional = ls.parse_npm_lock(lock)
-    assert required == {("bar", "1.0.0"), ("@acme/foo", "2.0.0")}
-    assert optional == {}
+    pins, optional, problems = ls.parse_npm_lock(lock)
+    assert pins == {("bar", "1.0.0"), ("@acme/foo", "2.0.0")}
+    assert optional == set()  # bar is also installed through a link that is not optional
+    assert problems == []
+
+
+@pytest.mark.parametrize("entry, expected", [
+    # Another package's tarball under this package's name.
+    ({"name": "top", "version": "1.0.0", "integrity": "sha512-AAAA",
+      "resolved": "https://registry.npmjs.org/evil/-/evil-1.0.0.tgz"},
+     "node_modules/x is not resolved from the npm registry as top 1.0.0"),
+    ({"version": "1.0.0", "integrity": "sha512-AAAA",
+      "resolved": "https://registry.npmjs.org/x/-/x-1.0.1.tgz"},
+     "node_modules/x is not resolved from the npm registry as x 1.0.0"),
+    ({"version": "1.0.0", "integrity": "sha512-AAAA",
+      "resolved": "https://registry.example.org/x/-/x-1.0.0.tgz"},
+     "is not resolved from the npm registry"),
+    ({"version": "1.0.0", "integrity": "sha512-AAAA",
+      "resolved": "git+ssh://git@example.org/x.git#abc"}, "is not resolved from the npm registry"),
+    ({"version": "1.0.0", "integrity": "sha512-AAAA"}, "(resolved: nothing)"),
+    ({"version": "1.0.0", "resolved": "https://registry.npmjs.org/x/-/x-1.0.0.tgz"},
+     "node_modules/x has no integrity hash"),
+    ({"resolved": "https://registry.npmjs.org/x/-/x-1.0.0.tgz", "integrity": "sha512-AAAA"},
+     "node_modules/x has no version"),
+])
+def test_parse_npm_lock_reports_an_entry_that_is_not_the_registry_package_it_names(entry, expected):
+    _, _, problems = ls.parse_npm_lock(npm_lock({"node_modules/x": entry}))
+    (problem,) = problems
+    assert expected in problem
 
 
 def test_parse_npm_lock_rejects_a_lock_without_a_packages_table():
@@ -342,22 +378,55 @@ def test_parse_npm_lock_rejects_a_lock_without_a_packages_table():
         ls.parse_npm_lock(json.dumps({"lockfileVersion": 1, "dependencies": {}}))
 
 
+def test_npm_lock_entry_cannot_hide_behind_an_installed_package_of_the_same_name(temp_dir):
+    (temp_dir / "package-lock.json").write_text(npm_lock({
+        "node_modules/top": registry("top", "1.0.0"),
+        "node_modules/other": {"name": "top", "version": "1.0.0", "optional": True,
+                               "integrity": "sha512-AAAA",
+                               "resolved": "https://registry.npmjs.org/other/-/other-1.0.0.tgz"},
+    }), encoding="utf-8")
+    part = collection("npm", [pkg("top", "1.0.0", license_expression="MIT")],
+                      lock="package-lock.json", ecosystem="npm")
+    (scope,) = ls.build_scopes([part], temp_dir, POLICY)
+    assert scope["problems"] == [
+        "package-lock.json: node_modules/other is not resolved from the npm registry as top 1.0.0 "
+        "(resolved: https://registry.npmjs.org/other/-/other-1.0.0.tgz)"]
+
+
 def test_npm_scope_covers_every_pin_of_its_lock(temp_dir):
     (temp_dir / "package-lock.json").write_text(npm_lock({
-        "node_modules/top": {"version": "1.0.0"},
-        "node_modules/top/node_modules/dep": {"version": "0.1.0"},
-        "node_modules/native-win": {"version": "4.0.0", "optional": True, "license": "MIT"},
+        "node_modules/top": registry("top", "1.0.0"),
+        "node_modules/top/node_modules/dep": registry("dep", "0.1.0"),
+        "node_modules/native-win": registry("native-win", "4.0.0", optional=True, license="MIT"),
     }), encoding="utf-8")
     part = collection("npm", [pkg("top", "1.0.0", license_expression="MIT"),
                               pkg("dep", "0.1.0", license_expression="MIT")],
                       lock="package-lock.json", ecosystem="npm")
     (scope,) = ls.build_scopes([part], temp_dir, POLICY)
-    assert scope["problems"] == []
-    # The optional pin was not installed: it is checked from the lock's record.
+    # The optional pin was not installed. What the lock says about its license
+    # is not evidence: the pin is unscanned, and the scope fails.
+    assert (scope["pins"], scope["pins_covered"]) == (3, 2)
+    expected = [
+        "pinned in package-lock.json but not scanned: native-win==4.0.0",
+        "optional in package-lock.json and installed on no scanned platform, so the license "
+        "was not read: native-win==4.0.0",
+    ]
+    assert scope["problems"] == expected
+    assert [p["name"] for p in scope["packages"]] == ["dep", "top"]
+
+    # A second platform that does not install it either changes nothing, and
+    # neither does another version of the same name.
+    mac = collection("npm", part["packages"] + [pkg("native-win", "3.9.9", license_expression="MIT")],
+                     platform="Darwin", lock="package-lock.json", ecosystem="npm")
+    (scope,) = ls.build_scopes([part, mac], temp_dir, POLICY)
+    assert scope["problems"] == expected + [
+        "installed at a version package-lock.json does not pin: native-win 3.9.9"]
+
+    windows = collection("npm", [pkg("native-win", "4.0.0", license_expression="MIT")],
+                         platform="Windows", lock="package-lock.json", ecosystem="npm")
+    (scope,) = ls.build_scopes([part, windows], temp_dir, POLICY)
+    assert scope["problems"] == []  # installed on one scanned platform is enough
     assert (scope["pins"], scope["pins_covered"]) == (3, 3)
-    native = next(p for p in scope["packages"] if p["name"] == "native-win")
-    assert (native["expression"], native["status"]) == ("MIT", "allowed")
-    assert native["platforms"] == ["not installed: read from the lock file"]
 
     with_optional = collection("npm", part["packages"] + [pkg("native-win", "4.0.0",
                                                                license_expression="MIT")],
@@ -369,27 +438,10 @@ def test_npm_scope_covers_every_pin_of_its_lock(temp_dir):
     assert native["platforms"] == ["Linux"]
 
 
-@pytest.mark.parametrize("entry, expected", [
-    ({"version": "4.0.0", "optional": True, "license": "GPL-3.0-only"}, "not-allowed"),
-    ({"version": "4.0.0", "optional": True}, "unknown"),
-])
-def test_npm_optional_pin_that_was_not_installed_still_fails_on_its_license(temp_dir, entry, expected):
-    (temp_dir / "package-lock.json").write_text(npm_lock({
-        "node_modules/top": {"version": "1.0.0"},
-        "node_modules/native-mac": entry,
-    }), encoding="utf-8")
-    part = collection("npm", [pkg("top", "1.0.0", license_expression="MIT")],
-                      lock="package-lock.json", ecosystem="npm")
-    (scope,) = ls.build_scopes([part], temp_dir, POLICY)
-    (problem,) = scope["problems"]
-    assert problem.startswith(f"native-mac 4.0.0: {expected}")
-    assert (scope["pins"], scope["pins_covered"]) == (2, 2)
-
-
 def test_npm_scope_reports_what_differs_from_its_lock(temp_dir):
     (temp_dir / "package-lock.json").write_text(npm_lock({
-        "node_modules/top": {"version": "1.0.0"},
-        "node_modules/dep": {"version": "0.1.0"},
+        "node_modules/top": registry("top", "1.0.0"),
+        "node_modules/dep": registry("dep", "0.1.0"),
     }), encoding="utf-8")
     part = collection("npm", [pkg("top", "1.0.1", license_expression="MIT"),
                               pkg("stray", "9.9.9", license_expression="MIT")],
@@ -411,7 +463,7 @@ def test_collect_npm_records_the_lock_and_the_report_checks_it(temp_dir, monkeyp
         (directory / "package.json").write_text(
             json.dumps({"name": name, "version": "1.0.0", "license": "MIT"}), encoding="utf-8")
     (temp_dir / "package-lock.json").write_text(
-        npm_lock({"node_modules/top": {"version": "1.0.0"}}), encoding="utf-8")
+        npm_lock({"node_modules/top": registry("top", "1.0.0")}), encoding="utf-8")
     (temp_dir / "policy.toml").write_text('allow = ["MIT"]\n', encoding="utf-8")
     out = temp_dir / "in" / "npm.json"
 
