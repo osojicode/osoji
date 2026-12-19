@@ -70,18 +70,29 @@ def parse_lock(text: str) -> set[tuple[str, str]]:
     return pins
 
 
-def parse_npm_lock(text: str) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
-    """Return the ``(name, version)`` pins of a ``package-lock.json``.
+_NPM_REGISTRY = "https://registry.npmjs.org/"
 
-    The first set holds every pin. The second names the optional ones, which
-    npm skips on a platform they do not support. An optional pin is still a
-    pin: its license is read from the installed package, never from what the
-    lock says about it, so it has to be installed on some scanned platform.
+
+def parse_npm_lock(text: str) -> tuple[set[tuple[str, str]], set[tuple[str, str]], list[str]]:
+    """Return ``(pins, optional pins, problems)`` for a ``package-lock.json``.
+
+    The first set holds every ``(name, version)`` pin. The second names the
+    optional ones, which npm skips on a platform they do not support. An
+    optional pin is still a pin: its license is read from the installed
+    package, never from what the lock says about it, so it has to be
+    installed on some scanned platform.
 
     Only what is installed under ``node_modules`` is a pin. Other entries
     are the project's own directories (the root, workspaces, ``file:``
     dependencies); one of those is counted through the ``node_modules`` link
     that points at it.
+
+    The lock file is part of the change under review, and pins are compared
+    by name and version. That is sound only if an entry is the package its
+    name and version say it is, so each entry must be resolved from the npm
+    registry at exactly that name and version, with a hash. Anything else
+    (another registry, a git or tarball address, a name that does not match
+    the address) is returned as a problem.
     """
     data = json.loads(text)
     packages = data.get("packages")
@@ -90,20 +101,37 @@ def parse_npm_lock(text: str) -> tuple[set[tuple[str, str]], set[tuple[str, str]
     pins: set[tuple[str, str]] = set()
     optional: set[tuple[str, str]] = set()
     always: set[tuple[str, str]] = set()
+    problems: list[str] = []
     for key, entry in packages.items():
         if "node_modules/" not in key:
             continue
         installed_name = key.rsplit("node_modules/", 1)[-1]
         if entry.get("link"):
-            target = packages.get(entry.get("resolved", ""), {})
-            name, version = target.get("name") or installed_name, target.get("version")
+            # npm leaves the name out when it equals the directory's name.
+            directory = str(entry.get("resolved", ""))
+            target = packages.get(directory, {})
+            name = target.get("name") or directory.rsplit("/", 1)[-1] or installed_name
+            version = target.get("version")
+            if version is None:
+                continue  # the installed side cannot describe a package with no version either
         else:
             name, version = entry.get("name") or installed_name, entry.get("version")
-        if version is None:
-            continue  # the installed side cannot describe a package with no version either
+            if version is None:
+                problems.append(f"{key} has no version in the lock file")
+                continue
+            # A bundled package has no address of its own: it arrives inside
+            # the package that bundles it.
+            if not entry.get("inBundle"):
+                expected = f"{_NPM_REGISTRY}{name}/-/{name.rsplit('/', 1)[-1]}-{version}.tgz"
+                if entry.get("resolved") != expected:
+                    problems.append(
+                        f"{key} is not resolved from the npm registry as {name} {version} "
+                        f"(resolved: {entry.get('resolved') or 'nothing'})")
+                elif not entry.get("integrity"):
+                    problems.append(f"{key} has no integrity hash in the lock file")
         pins.add((name, version))
         (optional if entry.get("optional") else always).add((name, version))
-    return pins, optional - always
+    return pins, optional - always, problems
 
 
 # ---------------------------------------------------------------------------
@@ -640,10 +668,11 @@ def build_scopes(collections: list[dict[str, Any]], repo: Path, policy: Policy) 
         first = parts[0]
         pins: set[tuple[str, str]] | None = None
         optional_pins: set[tuple[str, str]] = set()
+        lock_problems: list[str] = []
         if first.get("lock"):
             lock_text = (repo / first["lock"]).read_text(encoding="utf-8")
             if first["ecosystem"] == "npm":
-                pins, optional_pins = parse_npm_lock(lock_text)
+                pins, optional_pins, lock_problems = parse_npm_lock(lock_text)
             else:
                 pins = parse_lock(lock_text)
         pin_names = {name for name, _ in pins} if pins is not None else set()
@@ -694,10 +723,10 @@ def build_scopes(collections: list[dict[str, Any]], repo: Path, policy: Policy) 
             skipped = sorted(f"{n}=={v}" for n, v in (pins - scanned) & optional_pins)
             if skipped:
                 problems.append(
-                    f"{len(skipped)} of the unscanned pins in {first['lock']} are optional "
-                    "packages that npm did not install on the scanned platforms; their licenses "
-                    "were not read: " + ", ".join(skipped)
+                    f"optional in {first['lock']} and installed on no scanned platform, so the "
+                    "license was not read: " + ", ".join(skipped)
                 )
+            problems += [f"{first['lock']}: {p}" for p in lock_problems]
             problems += [
                 f"installed at a version {first['lock']} does not pin: {p['name']} {p['version']}"
                 for p in packages if (p["name"], p["version"]) not in pins
