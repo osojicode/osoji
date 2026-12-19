@@ -289,6 +289,145 @@ def test_scope_reports_the_unscanned_half_of_a_name_pinned_twice(temp_dir):
     assert (scope["pins"], scope["pins_covered"]) == (2, 1)
 
 
+def npm_lock(packages: dict[str, dict]) -> str:
+    return json.dumps({"lockfileVersion": 3, "packages": {"": {"name": "root"}, **packages}})
+
+
+def test_parse_npm_lock_reads_nested_scoped_aliased_and_optional_entries():
+    required, optional = ls.parse_npm_lock(npm_lock({
+        "node_modules/top": {"version": "1.0.0"},
+        "node_modules/@scope/pkg": {"version": "2.0.0"},
+        "node_modules/top/node_modules/nested": {"version": "0.1.0"},
+        "node_modules/alias": {"name": "real-name", "version": "3.0.0"},
+        "node_modules/native-win": {"version": "4.0.0", "optional": True, "license": "MIT"},
+        "node_modules/native-mac": {"version": "4.0.0", "optional": True},
+        "node_modules/both-ways": {"version": "5.0.0"},
+        "node_modules/top/node_modules/both-ways": {"version": "5.0.0", "optional": True},
+    }))
+    assert required == {("top", "1.0.0"), ("@scope/pkg", "2.0.0"), ("nested", "0.1.0"),
+                        ("real-name", "3.0.0"), ("both-ways", "5.0.0")}
+    assert optional == {("native-win", "4.0.0"): "MIT", ("native-mac", "4.0.0"): None}
+
+
+def test_parse_npm_lock_requires_everything_a_full_install_has():
+    required, optional = ls.parse_npm_lock(npm_lock({
+        "node_modules/dev-tool": {"version": "1.0.0", "dev": True},
+        "node_modules/dev-or-optional": {"version": "1.0.0", "devOptional": True},
+        "node_modules/peer-dep": {"version": "1.0.0", "peer": True},
+        "node_modules/top/node_modules/bundled": {"version": "1.0.0", "inBundle": True},
+    }))
+    assert required == {("dev-tool", "1.0.0"), ("dev-or-optional", "1.0.0"),
+                        ("peer-dep", "1.0.0"), ("bundled", "1.0.0")}
+    assert optional == {}
+
+
+def test_parse_npm_lock_counts_a_local_directory_through_its_link_only():
+    lock = json.dumps({"lockfileVersion": 3, "packages": {
+        "": {"name": "root", "version": "9.9.9"},
+        "packages/bar": {"version": "1.0.0"},
+        "node_modules/bar": {"resolved": "packages/bar", "link": True},
+        "vendor/renamed": {"name": "@acme/foo", "version": "2.0.0"},
+        "node_modules/@acme/foo": {"resolved": "vendor/renamed", "link": True},
+        "packages/unversioned": {"name": "unversioned"},
+        "node_modules/unversioned": {"resolved": "packages/unversioned", "link": True},
+        "node_modules/no-version": {"resolved": "https://example.org/x.tgz"},
+    }})
+    required, optional = ls.parse_npm_lock(lock)
+    assert required == {("bar", "1.0.0"), ("@acme/foo", "2.0.0")}
+    assert optional == {}
+
+
+def test_parse_npm_lock_rejects_a_lock_without_a_packages_table():
+    with pytest.raises(SystemExit, match="packages"):
+        ls.parse_npm_lock(json.dumps({"lockfileVersion": 1, "dependencies": {}}))
+
+
+def test_npm_scope_covers_every_pin_of_its_lock(temp_dir):
+    (temp_dir / "package-lock.json").write_text(npm_lock({
+        "node_modules/top": {"version": "1.0.0"},
+        "node_modules/top/node_modules/dep": {"version": "0.1.0"},
+        "node_modules/native-win": {"version": "4.0.0", "optional": True, "license": "MIT"},
+    }), encoding="utf-8")
+    part = collection("npm", [pkg("top", "1.0.0", license_expression="MIT"),
+                              pkg("dep", "0.1.0", license_expression="MIT")],
+                      lock="package-lock.json", ecosystem="npm")
+    (scope,) = ls.build_scopes([part], temp_dir, POLICY)
+    assert scope["problems"] == []
+    # The optional pin was not installed: it is checked from the lock's record.
+    assert (scope["pins"], scope["pins_covered"]) == (3, 3)
+    native = next(p for p in scope["packages"] if p["name"] == "native-win")
+    assert (native["expression"], native["status"]) == ("MIT", "allowed")
+    assert native["platforms"] == ["not installed: read from the lock file"]
+
+    with_optional = collection("npm", part["packages"] + [pkg("native-win", "4.0.0",
+                                                               license_expression="MIT")],
+                               lock="package-lock.json", ecosystem="npm")
+    (scope,) = ls.build_scopes([with_optional], temp_dir, POLICY)
+    assert scope["problems"] == []
+    assert (scope["pins"], scope["pins_covered"]) == (3, 3)
+    native = next(p for p in scope["packages"] if p["name"] == "native-win")
+    assert native["platforms"] == ["Linux"]
+
+
+@pytest.mark.parametrize("entry, expected", [
+    ({"version": "4.0.0", "optional": True, "license": "GPL-3.0-only"}, "not-allowed"),
+    ({"version": "4.0.0", "optional": True}, "unknown"),
+])
+def test_npm_optional_pin_that_was_not_installed_still_fails_on_its_license(temp_dir, entry, expected):
+    (temp_dir / "package-lock.json").write_text(npm_lock({
+        "node_modules/top": {"version": "1.0.0"},
+        "node_modules/native-mac": entry,
+    }), encoding="utf-8")
+    part = collection("npm", [pkg("top", "1.0.0", license_expression="MIT")],
+                      lock="package-lock.json", ecosystem="npm")
+    (scope,) = ls.build_scopes([part], temp_dir, POLICY)
+    (problem,) = scope["problems"]
+    assert problem.startswith(f"native-mac 4.0.0: {expected}")
+    assert (scope["pins"], scope["pins_covered"]) == (2, 2)
+
+
+def test_npm_scope_reports_what_differs_from_its_lock(temp_dir):
+    (temp_dir / "package-lock.json").write_text(npm_lock({
+        "node_modules/top": {"version": "1.0.0"},
+        "node_modules/dep": {"version": "0.1.0"},
+    }), encoding="utf-8")
+    part = collection("npm", [pkg("top", "1.0.1", license_expression="MIT"),
+                              pkg("stray", "9.9.9", license_expression="MIT")],
+                      lock="package-lock.json", ecosystem="npm")
+    (scope,) = ls.build_scopes([part], temp_dir, POLICY)
+    text = "\n".join(scope["problems"])
+    assert "not scanned: top==1.0.0" in text
+    assert "not scanned: dep==0.1.0" in text
+    assert "a version package-lock.json does not pin: top 1.0.1" in text
+    assert "a version package-lock.json does not pin: stray 9.9.9" in text
+    assert (scope["pins"], scope["pins_covered"]) == (2, 0)
+
+
+def test_collect_npm_records_the_lock_and_the_report_checks_it(temp_dir, monkeypatch):
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    for name in ("top", "stray"):
+        directory = temp_dir / "tree" / "node_modules" / name
+        directory.mkdir(parents=True)
+        (directory / "package.json").write_text(
+            json.dumps({"name": name, "version": "1.0.0", "license": "MIT"}), encoding="utf-8")
+    (temp_dir / "package-lock.json").write_text(
+        npm_lock({"node_modules/top": {"version": "1.0.0"}}), encoding="utf-8")
+    (temp_dir / "policy.toml").write_text('allow = ["MIT"]\n', encoding="utf-8")
+    out = temp_dir / "in" / "npm.json"
+
+    assert ls.main(["collect-npm", "--scope", "npm", "--title", "Npm", "--root", str(temp_dir / "tree"),
+                    "--lock", "package-lock.json", "--out", str(out)]) == 0
+    assert json.loads(out.read_text(encoding="utf-8"))["lock"] == "package-lock.json"
+
+    report = temp_dir / "report.md"
+    code = ls.main(["report", "--policy", str(temp_dir / "policy.toml"), "--inputs", str(temp_dir / "in"),
+                    "--repo", str(temp_dir), "--require-scope", "npm", "--markdown", str(report)])
+    assert code == 1
+    text = report.read_text(encoding="utf-8")
+    assert "a version package-lock.json does not pin: stray 1.0.0" in text
+    assert "| 1 of 1 |" in text
+
+
 def test_installer_is_part_of_a_scope_only_when_the_lock_pins_it(temp_dir):
     (temp_dir / "tools.lock").write_text("pip==26.2.1\n", encoding="utf-8")
     (temp_dir / "plain.lock").write_text("click==8.4.2\n", encoding="utf-8")
