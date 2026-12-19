@@ -93,6 +93,11 @@ def parse_npm_lock(text: str) -> tuple[set[tuple[str, str]], set[tuple[str, str]
     registry at exactly that name and version, with a hash. Anything else
     (another registry, a git or tarball address, a name that does not match
     the address) is returned as a problem.
+
+    A bundled package has no address of its own: it arrives inside the
+    tarball of the package that bundles it. It is accepted only as that: an
+    entry nested directly under another lock entry, with no address and no
+    name other than its directory's.
     """
     data = json.loads(text)
     packages = data.get("packages")
@@ -119,9 +124,16 @@ def parse_npm_lock(text: str) -> tuple[set[tuple[str, str]], set[tuple[str, str]
             if version is None:
                 problems.append(f"{key} has no version in the lock file")
                 continue
-            # A bundled package has no address of its own: it arrives inside
-            # the package that bundles it.
-            if not entry.get("inBundle"):
+            if entry.get("inBundle"):
+                parent = key[: -len("/node_modules/" + installed_name)]
+                if (not key.endswith("/node_modules/" + installed_name)
+                        or not isinstance(packages.get(parent), dict)
+                        or "resolved" in entry or name != installed_name):
+                    problems.append(
+                        f"{key} is marked as bundled but is not a plain entry inside another "
+                        "package (it must be nested under a lock entry, with no address and "
+                        "no other name)")
+            else:
                 expected = f"{_NPM_REGISTRY}{name}/-/{name.rsplit('/', 1)[-1]}-{version}.tgz"
                 if entry.get("resolved") != expected:
                     problems.append(
@@ -603,6 +615,23 @@ def describe_npm_package(directory: Path) -> dict[str, Any] | None:
     }
 
 
+def _merge_npm_copies(first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any]:
+    """One record for two installed copies with the same name and version.
+
+    Copies of one registry package are identical. If two copies declare
+    different licenses they are not the same package, and neither may hide
+    behind the other: the record requires both licenses, and a copy with no
+    license leaves the record with none.
+    """
+    merged = dict(first)
+    one, other = first["license_expression"], second["license_expression"]
+    if one != other:
+        merged["license_expression"] = f"({one}) AND ({other})" if one and other else None
+    for field in ("license_files", "binaries"):
+        merged[field] = sorted(set(first[field]) | set(second[field]))
+    return merged
+
+
 def iter_npm_packages(root: Path) -> list[dict[str, Any]]:
     """Every package under ``root/node_modules``, nested copies included."""
     found: dict[tuple[str, str], dict[str, Any]] = {}
@@ -620,7 +649,8 @@ def iter_npm_packages(root: Path) -> list[dict[str, Any]]:
                     continue
                 package = describe_npm_package(candidate)
                 if package:
-                    found[(package["name"], package["version"])] = package
+                    key = (package["name"], package["version"])
+                    found[key] = _merge_npm_copies(found[key], package) if key in found else package
                 pending.append(candidate / "node_modules")
     return [found[key] for key in sorted(found)]
 
