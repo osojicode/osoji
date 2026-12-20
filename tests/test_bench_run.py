@@ -61,6 +61,18 @@ class TestSelectParents:
                 _row("b", "p2", "b.md", date="2026-02-01T00:00:00Z")]
         assert [p["parent"] for p in select_parents(rows, reader="r1", max_parents=1)] == ["p2"]
 
+    @pytest.mark.parametrize("limit", [None, 1])
+    def test_only_checkout_rows_select_parents_and_documents(self, limit):
+        checkout = [_row("a", "p1", "README.md", date="2026-01-01T00:00:00Z")]
+        mixed = checkout + [
+            _row("b", "p2", "docs/self.md", date="2026-02-01T00:00:00Z", domain="document"),
+            _row("c", "p3", "docs/sibling.md", date="2026-03-01T00:00:00Z", domain="workspace"),
+            _row("d", "p4", "docs/ext.md", date="2026-04-01T00:00:00Z", domain="world"),
+            _row("e", "p1", "docs/self.md", date="2026-01-01T00:00:00Z", domain="document"),
+        ]
+        expected = select_parents(checkout, reader="r1", max_parents=limit)
+        assert select_parents(mixed, reader="r1", max_parents=limit) == expected
+
 
 class TestSnapshotPlan:
     """One substrate per repo: rows whose removed text is still present at a
@@ -117,6 +129,23 @@ class TestSnapshotPlan:
         rows = [{**_row("z", fix1, "docs/gone.md", date="x"), "minus_text": ["anything"]}]
         plan, selected = snapshot_plan(repo_path, fix1, rows, reader="r1")
         assert plan == [] and selected == {}
+
+    def test_document_rows_do_not_change_fixed_or_automatic_snapshots(self, repo):
+        from bench.run import best_snapshot, snapshot_plan
+        repo_path, base, fix1, fix2 = repo
+        checkout = [{**_row("a", base, "README.md", date="1"), "minus_text": ["wrong one"]}]
+        mixed = checkout + [
+            {**_row("b", fix2, "README.md", date="2", domain="document"), "minus_text": ["right one"]},
+            {**_row("c", fix2, "docs/x.md", date="2", domain="document"), "minus_text": ["fresh"]},
+            {**_row("d", fix1, "README.md", date="3", domain="document"), "minus_text": ["wrong two"]},
+            {**_row("e", fix1, "docs/x.md", date="3", domain="workspace"), "minus_text": ["stale"]},
+        ]
+        expected = best_snapshot(repo_path, checkout, reader="r1")
+        assert expected == (base, 1, {base: 1})
+        assert best_snapshot(repo_path, mixed, reader="r1") == expected
+        for sha in (base, fix2):
+            plan = snapshot_plan(repo_path, sha, checkout, reader="r1")
+            assert snapshot_plan(repo_path, sha, mixed, reader="r1") == plan
 
 
 class TestIssuesFromResults:
