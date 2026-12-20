@@ -1,12 +1,15 @@
 """Label mined benchmark rows with an LLM reader (wiki specs/0005, Phase 0.1).
 
 Each row from ``bench.mine`` is one hunk group of a docs-only commit, seen
-at the commit's parent. A reader decides whether the removed text asserted
-something the parent repository contradicts (a *correction*), what the
-truth of that claim depends on (decisions/0029's verification domains),
-which PR #643 kind it is, and what the claim asserts (its *shape*, which is
-what an extractor would have to recognise). One label per reader is kept,
-so repeated runs build a panel; consensus is a separate step.
+at the commit's parent. A reader decides whether the removed text made a
+false claim at the parent (or taught a deprecated form), what the truth of
+that claim depends on (verification domain: ``document``, ``checkout``,
+``workspace``, ``world``, ``runtime``, or ``other``), which correction kind it is, what
+the claim asserts (its *shape*, which is what an extractor would have to
+recognise), and whether deciding it turns on an unshown fact in the parent
+tree (``needs_tree_check``). Each written label is stamped with
+``LABEL_VERSION``; one label per reader is kept, so repeated runs build a
+panel and consensus is a separate step.
 
 Usage:
     python scripts/bench/label.py --rows bench/<name>/rows.jsonl \
@@ -20,6 +23,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -28,12 +32,18 @@ from osoji.config import Config
 from osoji.llm.runtime import create_runtime
 from osoji.llm.types import CompletionOptions, Message, MessageRole, ToolDefinition
 
+if __package__ in (None, ""):  # run as `python scripts/bench/label.py`
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from bench.score import needs_tree_check  # noqa: E402
+
+LABEL_VERSION = "1.2"
 PARTITIONS = ("correction", "deletion", "addition", "restructure", "generated", "other")
-DOMAINS = ("checkout", "world", "runtime")
+DOMAINS = ("document", "checkout", "workspace", "world", "runtime", "other")
 KINDS = (
     "false_statement", "nonexistent_artifact", "wrong_signature", "omission_from_list",
     "stale_pointer", "wrong_path", "wrong_count", "stale_version", "inverted_semantics",
-    "wrong_command", "other",
+    "wrong_command", "deprecated_form", "other",
 )
 CLAIM_SHAPES = ("path", "script", "symbol_signature", "behaviour", "enumeration", "value", "other")
 
@@ -51,11 +61,18 @@ LABEL_TOOL = ToolDefinition(
             "claim_shape": {"type": "string", "enum": list(CLAIM_SHAPES)},
             "claim": {
                 "type": "string",
-                "description": "One sentence: what the parent text asserted and what is actually true.",
+                "description": (
+                    "In one sentence, state what the removed text asserted and the correction. "
+                    "When needs_tree_check is true, state what the fix implies and mark it as unverified."
+                ),
             },
             "evidence_path": {
                 "type": "string",
                 "description": "Repository file most likely to decide the claim, or an empty string.",
+            },
+            "needs_tree_check": {
+                "type": "boolean",
+                "description": "True when the label turns on a parent-tree fact not shown in the diff or context.",
             },
             "reasoning": {"type": "string"},
             "confidence": {"type": "number", "minimum": 0, "maximum": 1},
@@ -64,31 +81,36 @@ LABEL_TOOL = ToolDefinition(
     },
 )
 
-SYSTEM_PROMPT = """You adjudicate one hunk group from a documentation-only commit in an open-source repository. You see the text the commit removed, the text it added, and the surrounding lines as they stood at the commit's PARENT. Your job is to say whether the removed text was a claim about the repository that was false at the parent, and to characterise that claim so a mechanical checker could be measured against it.
+SYSTEM_PROMPT = """You adjudicate one hunk group from a documentation-only commit in an open-source repository. You see the text the commit removed, the text it added, and the surrounding lines as they stood at the commit's PARENT. Your job is to say whether the removed text was a claim about the repository that was false at the parent or taught a form already deprecated or superseded there, and to characterise that claim so a mechanical checker could be measured against it.
 
 ## partition — what kind of edit this was
-- correction: the removed text asserted something the parent repository contradicts (a path, command, name, signature, count, default, or described behaviour that was not true of the code or tree at the parent).
+- correction: the removed text asserted something the parent repository contradicts (a path, command, name, signature, count, default, or described behaviour that was not true of the code or tree at the parent). A claim the document itself contradicts also counts as a correction. When the old form still worked at the parent but was already deprecated or superseded there, replacing it with the preferred form is a correction of kind deprecated_form.
 - deletion: false text was removed without replacement. Counts as a correction of that text.
 - addition: nothing removed was wrong; the edit only adds information.
-- restructure: rewording, moving, reformatting, or renaming notation that preserves every claim; also removal of stale-but-not-false text.
+- restructure: rewording, moving, reformatting, or renaming notation that preserves every claim; also removal of redundant or historical text that taught no deprecated or superseded form.
 - generated: tooling output (rendered tables, badges, generated indices).
 - other: none of the above fits; say why in reasoning.
 
-Principles: absence of detail is not a contradiction; a claim that became false because the world changed is still a correction of that text; a fix that changes only tone, tense, or style is a restructure.
+Principles: for reworded prose, choose correction when a careful reader of the old text would have believed something the code contradicts. Hedged or incomplete wording counts only if the qualified claim itself is contradicted. An omitted list member counts only if the text presented the list as complete; a claim that became false because the world changed is still a correction of that text; a fix that changes only tone, tense, or style is a restructure.
 
 ## domain — what the claim's truth depends on (corrections and deletions; otherwise none)
-- checkout: decidable by reading the repository at the parent commit (files, scripts, symbols, defaults, documented behaviour of the code in the tree).
-- world: depends on facts outside the repository (a registry, a third-party tool's behaviour, an external service, release history).
+- document: the contradiction can be resolved from the document alone, without consulting repository code.
+- checkout: decidable by reading the repository at the parent commit (files, scripts, symbols, defaults, documented behaviour of the code in the tree) with a competent reader's ordinary knowledge of the language and its ecosystem.
+- workspace: depends on a separately published sibling package of the same project that is absent from this repository.
+- world: depends on facts outside the repository (a registry, a third-party tool's behaviour, an external service, release history). Release state and registry contents belong here, including those of sibling packages.
 - runtime: depends on observing the program run (performance figures, timings, environment-specific outcomes).
+- other: the claim depends on something none of these domains describes. Request review and say what it depends on in reasoning.
 - none: the edit is not a correction, so no claim's truth is at stake.
 
 ## kind — the correction taxonomy
-false_statement (a described behaviour or fact is wrong), nonexistent_artifact (names a file, script, command, symbol or option that does not exist), wrong_signature (parameters, types, return shape, or member names are wrong), omission_from_list (a list presented as complete omits a member the code has), stale_pointer (a reference to a location or name that moved), wrong_path (a path that is wrong but the artifact exists elsewhere), wrong_count (a number of items is wrong), stale_version (a version, date, or release requirement is wrong), inverted_semantics (says X where the truth is not-X), wrong_command (a command line that cannot work as written), other.
+false_statement (a described behaviour or fact is wrong), nonexistent_artifact (names a file, script, command, symbol or option that does not exist), wrong_signature (parameters, types, return shape, or member names are wrong), omission_from_list (a list presented as complete omits a member the code has), stale_pointer (a reference to a location or name that moved), wrong_path (a path that is wrong but the artifact exists elsewhere), wrong_count (a number of items is wrong), stale_version (a version, date, or release requirement is wrong), inverted_semantics (says X where the truth is not-X), wrong_command (a command line that cannot work as written), deprecated_form (the fix replaces a working but deprecated or superseded form with the preferred one), other.
 
 ## claim_shape — what the claim asserts, in the checker's terms
 path (a file or directory exists at a location), script (a command, script, or task target exists or is invoked in a stated way), symbol_signature (a symbol, member, parameter, option or type exists or has a stated shape), behaviour (what the code does, in prose), enumeration (a list, set, or count presented as complete), value (a default, version, number, or configuration value), other.
 
-Write claim as one sentence in the document's own terms: what the parent text asserted, then what is actually true. Give evidence_path as the single repository file most likely to decide the claim, or an empty string. When torn between labels, choose other and explain. Call the label_doc_fix tool exactly once."""
+If the claim's truth or kind depends on a fact about the parent tree that the diff and context do not reveal, label your best reading and set needs_tree_check to true. In reasoning, state exactly what to look up in the parent tree. Do not guess that fact or choose other just because the tree is unseen. Otherwise set needs_tree_check to false.
+
+Write claim as one sentence in the document's own terms: what the parent text asserted, then what is actually true. When needs_tree_check is true, give the correction implied by the fix instead and explicitly mark it as unverified. Give evidence_path as the single repository file most likely to decide the claim, or an empty string. When torn between labels for reasons other than an unseen tree fact, choose other and explain. Call the label_doc_fix tool exactly once."""
 
 
 def _numbered(lines: list[str], start: int, prefix: str) -> str:
@@ -118,7 +140,7 @@ def build_messages(row: dict) -> tuple[str, str]:
 
 
 def validate_label(data: dict) -> dict:
-    """Coerce a tool payload into a label; unknown closed-set values route to ``other``."""
+    """Normalize a tool payload, preserving explicit ``other`` labels for review."""
 
     claim = data.get("claim")
     if not isinstance(claim, str) or not claim.strip():
@@ -139,6 +161,7 @@ def validate_label(data: dict) -> dict:
         "claim_shape": shape if shape in CLAIM_SHAPES else "other",
         "claim": claim.strip(),
         "evidence_path": evidence.strip() if isinstance(evidence, str) and evidence.strip() else None,
+        "needs_tree_check": needs_tree_check(data),
         "reasoning": str(data.get("reasoning") or "").strip(),
         "confidence": max(0.0, min(1.0, confidence)),
     }
@@ -201,6 +224,7 @@ async def label_rows(
             if not config.quiet:
                 print(f"  [fail] {row['row_id']}: {exc}", flush=True)
             return
+        label["label_version"] = LABEL_VERSION
         label["model"] = model
         label["labeled_at"] = datetime.now(timezone.utc).isoformat()
         row["labels"] = {**labels, reader: label}

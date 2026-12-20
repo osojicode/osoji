@@ -9,6 +9,7 @@ so a panel can be built from repeated runs.
 
 import asyncio
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -20,15 +21,19 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from bench.label import (  # noqa: E402
     CLAIM_SHAPES,
+    DOMAINS,
     KINDS,
     LABEL_TOOL,
+    LABEL_VERSION,
     PARTITIONS,
+    SYSTEM_PROMPT,
     build_messages,
     label_rows,
     validate_label,
 )
 from osoji.config import Config  # noqa: E402
 from osoji.llm.types import CompletionResult, ToolCall  # noqa: E402
+from osoji.llm.validate import validate_tool_input  # noqa: E402
 
 
 def _row(n: int = 1) -> dict:
@@ -74,14 +79,29 @@ class FakeProvider:
 
 class TestTaxonomy:
     def test_every_closed_set_has_an_other_outlet(self):
-        assert "other" in PARTITIONS and "other" in KINDS and "other" in CLAIM_SHAPES
+        for values in (PARTITIONS, DOMAINS, KINDS, CLAIM_SHAPES):
+            assert "other" in values
+
+    def test_domains_kinds_and_version_constants(self):
+        assert set(DOMAINS) == {"document", "checkout", "workspace", "world", "runtime", "other"}
+        assert "deprecated_form" in KINDS
+        assert LABEL_VERSION == "1.2"
 
     def test_tool_schema_enumerates_the_taxonomy(self):
         props = LABEL_TOOL.input_schema["properties"]
         assert props["partition"]["enum"] == list(PARTITIONS)
+        assert props["domain"]["enum"] == list(DOMAINS) + ["none"]
         assert props["kind"]["enum"] == list(KINDS)
         assert props["claim_shape"]["enum"] == list(CLAIM_SHAPES)
+        assert props["needs_tree_check"]["type"] == "boolean"
+        assert "needs_tree_check" not in LABEL_TOOL.input_schema["required"]
         assert set(LABEL_TOOL.input_schema["required"]) >= {"partition", "claim", "claim_shape"}
+
+    def test_tool_validator_accepts_optional_boolean_needs_tree_check(self):
+        assert validate_tool_input(_GOOD, LABEL_TOOL.input_schema) == []
+        assert validate_tool_input({**_GOOD, "needs_tree_check": True}, LABEL_TOOL.input_schema) == []
+        assert validate_tool_input({**_GOOD, "needs_tree_check": False}, LABEL_TOOL.input_schema) == []
+        assert validate_tool_input({**_GOOD, "needs_tree_check": None}, LABEL_TOOL.input_schema) != []
 
 
 class TestBuildMessages:
@@ -99,6 +119,36 @@ class TestBuildMessages:
         assert "correction" in system and "restructure" in system
         assert "claim_shape" in system or "claim shape" in system
 
+    @pytest.fixture
+    def sections(self):
+        sections = dict(re.findall(r"^## (\w+)[^\n]*\n(.*?)(?=^## |\Z)", SYSTEM_PROMPT, re.M | re.S))
+        sections["claim_shape"], _, instructions = sections["claim_shape"].partition("\n\n")
+        sections["needs_tree_check"], _, sections["output"] = instructions.rpartition("\n\n")
+        return sections
+
+    def test_prompt_defines_every_entry_in_its_own_section(self, sections):
+        for name, values in (("partition", PARTITIONS), ("domain", (*DOMAINS, "none")),
+                             ("kind", KINDS), ("claim_shape", CLAIM_SHAPES)):
+            if name in ("kind", "claim_shape"):
+                entries = dict(re.findall(r"(?:^|, )(\w+) \(([^)]+)\)", sections[name]))
+                assert sections[name].rstrip().endswith(", other.")
+                values = [value for value in values if value != "other"]
+            else:
+                entries = dict(re.findall(r"^- (\w+)(?: —|:) (\S.+)$", sections[name], re.M))
+            for value in values:
+                assert len(entries.get(value, "").split()) >= 3, (name, value)
+            if name == "domain":
+                assert "review" in entries["other"] and "reasoning" in entries["other"]
+
+    def test_tree_check_requires_lookup_reasoning(self, sections):
+        body = sections["needs_tree_check"]
+        assert "needs_tree_check" in body and "true" in body and "false" in body
+        assert "reasoning" in body and re.search(r"look(?:ed)? up|verify|check which", body)
+
+    def test_prompt_and_tool_allow_unverified_claims(self, sections):
+        for text in (sections["output"], LABEL_TOOL.input_schema["properties"]["claim"]["description"]):
+            assert "needs_tree_check" in text and "unverified" in text and "fix" in text
+
 
 class TestValidateLabel:
     def test_unknown_enum_values_route_to_other(self):
@@ -111,12 +161,36 @@ class TestValidateLabel:
     def test_unknown_domain_becomes_none(self):
         assert validate_label({**_GOOD, "domain": "elsewhere"})["domain"] is None
 
+    def test_other_domain_is_distinct_from_no_claim(self):
+        data = {**_GOOD, "domain": "other"}
+        assert validate_tool_input(data, LABEL_TOOL.input_schema) == []
+        assert validate_label(data)["domain"] == "other"
+        assert validate_label({**_GOOD, "domain": "none"})["domain"] is None
+
     def test_missing_claim_is_rejected(self):
         with pytest.raises(ValueError):
             validate_label({k: v for k, v in _GOOD.items() if k != "claim"})
 
     def test_confidence_is_clamped(self):
         assert validate_label({**_GOOD, "confidence": 7})["confidence"] == 1.0
+
+    def test_accepts_new_domains_and_deprecated_form_kind(self):
+        assert validate_label({**_GOOD, "domain": "document"})["domain"] == "document"
+        assert validate_label({**_GOOD, "domain": "workspace"})["domain"] == "workspace"
+        assert validate_label({**_GOOD, "kind": "deprecated_form"})["kind"] == "deprecated_form"
+
+    def test_needs_tree_check_defaults_false_and_preserves_boolean(self):
+        assert validate_label(_GOOD)["needs_tree_check"] is False
+        assert validate_label({**_GOOD, "needs_tree_check": True})["needs_tree_check"] is True
+        assert validate_label({**_GOOD, "needs_tree_check": False})["needs_tree_check"] is False
+
+    @pytest.mark.parametrize("value", ["true", "false", "yes", [False], 1, 2, None])
+    def test_non_boolean_tree_check_defaults_to_false(self, value):
+        assert validate_label({**_GOOD, "needs_tree_check": value})["needs_tree_check"] is False
+
+    def test_flagged_label_survives_empty_reasoning(self):
+        label = validate_label({**_GOOD, "needs_tree_check": True, "reasoning": ""})
+        assert label["needs_tree_check"] is True
 
 
 class TestLabelRows:
@@ -179,3 +253,25 @@ class TestLabelRows:
         written = [json.loads(l) for l in out.read_text(encoding="utf-8").splitlines()]
         assert written[0]["labels"] is None or "r1" not in (written[0]["labels"] or {})
         assert written[1]["labels"]["r1"]["kind"] == "false_statement"
+
+    def test_records_label_version_and_tolerates_unversioned_existing_labels(self, temp_dir):
+        config = Config(root_path=temp_dir, respect_gitignore=False, quiet=True)
+        out = temp_dir / "rows.labeled.jsonl"
+        legacy_row = _row(1)
+        legacy_row["labels"] = {
+            "legacy": {
+                "partition": "correction", "domain": "checkout", "kind": "false_statement",
+                "claim_shape": "value", "claim": "c", "evidence_path": None,
+                "reasoning": "r", "confidence": 0.8, "model": "old", "labeled_at": "2026-01-01T00:00:00Z",
+            },
+        }
+        out.write_text(json.dumps(legacy_row) + "\n", encoding="utf-8")
+        provider = FakeProvider(inputs=[{**_GOOD, "needs_tree_check": True}])
+
+        asyncio.run(label_rows([_row(1)], provider, config, model="m", reader="r1", out_path=out))
+
+        (written,) = [json.loads(l) for l in out.read_text(encoding="utf-8").splitlines()]
+        assert written["labels"]["r1"]["label_version"] == LABEL_VERSION
+        assert written["labels"]["r1"]["needs_tree_check"] is True
+        assert "label_version" not in written["labels"]["legacy"]
+        assert "needs_tree_check" not in written["labels"]["legacy"]

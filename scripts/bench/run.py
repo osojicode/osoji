@@ -3,8 +3,8 @@
 For each parent commit in the plan the runner checks the working tree out
 at that commit, refreshes osoji's substrate there (shadow docs are cached
 by source hash, so consecutive parents share most of the work), analyses
-only the documents the fix touched, and writes ``<parent>.json`` with the
-issues in the audit's shape for ``bench.score``. The tree is restored to
+only documents selected by checkout corrections and deletions, and writes
+``<parent>.json`` with audit issues for ``bench.score``. The tree is restored to
 its original ref afterwards. Parents already written are skipped, so a run
 is resumable; failures are recorded per parent and never stop the batch.
 
@@ -243,9 +243,9 @@ def main() -> None:
     ap.add_argument("--reader", default=None)
     ap.add_argument("--max-parents", type=int, default=None)
     ap.add_argument("--skip-shadow", action="store_true", help="do not refresh shadow docs (cells that don't use them)")
-    ap.add_argument("--snapshot", default=None, metavar="SHA",
-                    help="fixed-snapshot mode: evaluate every counting row whose removed text is still "
-                         "present at SHA, all at SHA (one substrate per repo); writes snapshot-rows.json")
+    ap.add_argument("--snapshot", default=None, metavar="SHA|auto",
+                    help="evaluate checkout corrections and deletions whose removed text is present at SHA. "
+                         "Use auto to choose the parent covering the most such rows. Writes snapshot-rows.json")
     ap.add_argument("--dry-run", action="store_true", help="print the plan and exit")
     ap.add_argument("--env-root", type=Path, default=Path("."), help="where .env lives (API keys)")
     args = ap.parse_args()
