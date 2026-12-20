@@ -2,6 +2,8 @@
 
 import textwrap
 
+import pytest
+
 from osoji.claims_docs import DocClaim, extract_doc_claims, is_placeholder
 
 
@@ -28,6 +30,111 @@ def test_extracts_npm_and_pnpm_script_claims_with_ecosystem():
 def test_package_manager_builtins_are_not_script_claims():
     claims = _claims("Run `npm install` then `pnpm install --frozen-lockfile` and `npm ci`.\n")
     assert [c for c in claims if c.kind == "script_exists"] == []
+
+
+def test_pnpm_run_options_are_not_script_names():
+    claims = _claims("`pnpm run -r --if-present build:adapter`")
+    assert [c.name for c in claims if c.kind == "script_exists"] == []
+
+
+def test_partial_script_names_and_words_inside_assignments_are_not_instructions():
+    claims = _claims('Run `npm run build:*`, `npm run package/task` or `make MSG="first second last" work`.')
+    assert [(c.name, c.instruction) for c in claims] == [
+        ("build:", False), ("package", False), ("second", False),
+    ]
+
+
+def test_instruction_is_scoped_to_the_invocation():
+    claims = _claims("Run `rm -f out.log && make check`, `make CC=gcc build` or `> npm test`.")
+    assert [(c.name, c.instruction) for c in claims] == [
+        ("check", False), ("build", True), ("test", True),
+    ]
+    assert all(c.modality == "exact" for c in claims)
+
+
+def test_quoted_make_assignments_with_different_shell_targets_are_not_instructions():
+    claims = _claims('Run `make CC="ccache gcc" build` or `make TESTARGS="-k smoke -v" test`.\n')
+    assert [(c.name, c.instruction) for c in claims] == [("smoke", False)]
+
+
+def test_unclosed_quotes_do_not_mark_commands_as_instructions():
+    claims = _claims('Run `make FOO="unclosed check` or `npm run build "unclosed`.\n')
+    assert [(c.name, c.instruction) for c in claims] == [("check", False), ("build", False)]
+
+
+def test_duplicate_script_mentions_keep_instructions_and_explicit_runs():
+    claims = _claims("""\
+        Instead of `cd client && make check`, run `make check`.
+        | `npm run test --workspace=client` | `npm test` |
+        `pnpm lint` or `pnpm run lint --filter client`
+        `pnpm run lint --filter client` or `pnpm lint`
+    """)
+    assert [(c.line, c.name) for c in claims] == [(1, "check"), (2, "test"), (3, "lint"), (4, "lint")]
+    assert all(c.instruction and c.explicit_run for c in claims)
+
+
+def test_only_the_invoked_runner_is_an_instruction():
+    claims = _claims("`npm run cli -- make check` and `echo npm run build`")
+    assert [(c.name, c.instruction) for c in claims] == [
+        ("cli", True), ("check", False), ("build", False),
+    ]
+
+
+def test_whole_shell_fence_must_be_runner_commands():
+    claims = _claims("""\
+        ```console
+        # local checks
+        $ make -j4 check  # parallel
+
+        > yarn run lint
+        ```
+        ~~~sh
+        make check
+        npm run lint
+        output
+        ~~~
+    """)
+    assert [(c.name, c.instruction) for c in claims] == [
+        ("check", True), ("lint", True), ("check", False), ("lint", False),
+    ]
+
+
+@pytest.mark.parametrize("line", [
+    'npm error Missing script: "test"', "npm install", "pnpm run -r build", "make -j4",
+])
+def test_runner_line_without_a_script_claim_disqualifies_the_fence(line):
+    claims = _claims(f"```sh\nnpm test\n{line}\n```")
+    assert [(c.name, c.instruction) for c in claims] == [("test", False)]
+
+
+def test_transcript_output_rules_out_instructions_and_preserves_claims():
+    claims = _claims("""\
+        ```console
+        $ npm test
+        npm error Missing script: "test"
+        ```
+
+        ```console
+        $ yarn test
+        yarn run v1.22.19
+        ```
+
+        ```sh
+        make check
+        > npm test
+        ```
+    """)
+    assert [(c.line, c.name, c.instruction) for c in claims] == [
+        (2, "test", False), (7, "test", False), (8, "v1.22.19", False),
+        (12, "check", False), (13, "test", False),
+    ]
+
+
+def test_instruction_does_not_replace_creation_modality():
+    claims = _claims("Create `src/x.ts` with `make scaffold`.")
+    assert [(c.name, c.modality, c.instruction) for c in claims] == [
+        ("scaffold", "creation", True), ("src/x.ts", "creation", False),
+    ]
 
 
 def test_extracts_make_targets():

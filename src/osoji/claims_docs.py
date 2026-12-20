@@ -10,7 +10,8 @@ and are not this module's job.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+import shlex
+from dataclasses import dataclass, replace
 
 # `npm run x`, `pnpm run x`, `yarn run x`, `pnpm x`, `yarn x`, `npm test|start`
 _SCRIPT_RE = re.compile(
@@ -31,8 +32,85 @@ _MAKE_TARGET_RE = re.compile(r"[A-Za-z_][\w.\-]*")
 # (`# make sure ...` in a bash fence names no target).
 _SHELL_COMMENT_RE = re.compile(r"(?:^|\s)#.*$")
 
+_PROMPT_RE = re.compile(r"^\s*(?:[$>]\s+)?")
+_MAKE_SELECTORS = {"--file", "--makefile", "--directory"}
+# GNU make accepts short switches in a group, e.g. -sCclient. Only
+# argument-free switches can precede the selector in the same token.
+_MAKE_SHORT_SELECTOR = re.compile(r"^-[bBmdehikLnpqrRsStvw]*[fC]")
+_PM_SELECTORS = {
+    "--prefix", "--dir", "--cwd", "--workspace", "--workspaces", "--workspace-root",
+    "--include-workspace-root", "--filter", "--filter-prod", "-r", "--recursive",
+}
 
-def _make_target(args: str) -> str | None:
+
+def _pm_script_name(match: re.Match[str]) -> str | None:
+    """The script named by a package-manager command, if it names one."""
+    name = match.group("run") or match.group("bare")
+    if name.startswith("-") or name in _PM_BUILTINS:
+        return None
+    if match.group("bare") and match.group("pm") == "npm" and name not in _NPM_SCRIPT_ALIASES:
+        return None
+    return name
+
+
+def _plain_runner_start(source: str) -> int | None:
+    """Offset of the command itself, never a runner mentioned in an argument."""
+    start = _PROMPT_RE.match(source).end()
+    command = source[start:]
+    make = _MAKE_RE.match(command)
+    pm = _SCRIPT_RE.match(command)
+    if not make and not (pm and _pm_script_name(pm)):
+        return None
+    # Accept simple shell words only. Do not interpret pipelines, substitutions,
+    # redirections, continuations or compound commands as a single invocation.
+    if re.search(r"[;&|<>()$`\\]", command):
+        return None
+    try:
+        args = shlex.split(command)[1:]
+    except ValueError:
+        return None
+    # Extraction also finds partial tokens and words inside quoted values.
+    # Those matches cannot establish what the shell actually passes.
+    if pm and pm.end() < len(command) and not command[pm.end()].isspace():
+        return None
+    if make:
+        target = _make_target(make.group("args").split())
+        if target is None or target != _make_target(args):
+            return None
+    for arg in args:
+        if arg == "--":
+            break
+        option = arg.partition("=")[0]
+        if make and (option in _MAKE_SELECTORS or _MAKE_SHORT_SELECTOR.match(arg)):
+            return None
+        if pm and (option in _PM_SELECTORS or arg.startswith(("-C", "-w", "-W", "-F"))):
+            return None
+    return start
+
+
+def _fence_instructions(lines: list[str], first: int) -> dict[int, int]:
+    """Line to command offset, discarded as a unit on any unrecognized line."""
+    offsets = {}
+    prompted = None
+    for i in range(first, len(lines)):
+        if _FENCE_RE.match(lines[i]):
+            break
+        source = _SHELL_COMMENT_RE.sub("", lines[i])
+        if not source.strip():
+            continue
+        start = _plain_runner_start(source)
+        if start is None:
+            return {}
+        # In a prompted transcript, unprompted output can resemble a command.
+        has_prompt = bool(source[:start].strip())
+        if prompted is not None and prompted != has_prompt:
+            return {}
+        prompted = has_prompt
+        offsets[i + 1] = start
+    return offsets
+
+
+def _make_target(args: list[str]) -> str | None:
     """The first literal target of a ``make`` invocation, or None.
 
     Skips options, the argument an option consumes, ``VAR=value``
@@ -40,7 +118,7 @@ def _make_target(args: str) -> str | None:
     not a literal target name (``$(TARGET)``, ``./configure``).
     """
     skip_next = False
-    for tok in args.split():
+    for tok in args:
         if skip_next:
             skip_next = False
             continue
@@ -124,6 +202,8 @@ class DocClaim:
     # which is ambiguous between "relative to this doc" and "relative to
     # the repo root" until the verifier tries both.
     from_link: bool = False
+    # A standalone invocation here, in an inline span or a runner-only shell fence.
+    instruction: bool = False
 
 
 def is_placeholder(token: str) -> bool:
@@ -190,29 +270,39 @@ def extract_doc_claims(doc_path: str, content: str) -> list[DocClaim]:
     # The ecosystem is part of the claim's identity: `make test` and `npm test`
     # on one line are two claims against two different namespaces, and a key
     # that omits it silently drops whichever came second.
-    seen: set[tuple[str, str, int, str | None]] = set()
+    seen: dict[tuple[str, str, int, str | None], int] = {}
     in_fence = False
     fence_lang = ""
+    fence_instructions: dict[int, int] = {}
 
     modality = "exact"
 
     def add(kind: str, name: str, line: int, text: str, eco: str | None,
-            explicit_run: bool = True, from_link: bool = False) -> None:
+            explicit_run: bool = True, from_link: bool = False,
+            instruction: bool = False) -> None:
         key = (kind, name, line, eco)
         if key in seen:
+            idx = seen[key]
+            previous = claims[idx]
+            claims[idx] = replace(
+                previous, instruction=previous.instruction or instruction,
+                explicit_run=previous.explicit_run or explicit_run,
+            )
             return
-        seen.add(key)
+        seen[key] = len(claims)
         claims.append(
             DocClaim(kind, name, doc_path, line, text, eco, in_fence, modality,
-                     explicit_run, doc_dir, from_link)
+                     explicit_run, doc_dir, from_link, instruction)
         )
 
-    for i, raw in enumerate(content.splitlines(), start=1):
+    lines = content.splitlines()
+    for i, raw in enumerate(lines, start=1):
         modality = "creation" if _CREATION_RE.search(raw) else "exact"
         fence_m = _FENCE_RE.match(raw)
         if fence_m:
             in_fence = not in_fence
             fence_lang = fence_m.group(2).lower() if in_fence else ""
+            fence_instructions = _fence_instructions(lines, i) if fence_lang in _SHELL_FENCE_LANGS else {}
             continue
 
         # A command is "a script a doc tells the reader to run" — that's a
@@ -222,27 +312,22 @@ def extract_doc_claims(doc_path: str, content: str) -> list[DocClaim]:
         command_sources = [raw] if in_fence else [m.group(1) for m in _BACKTICK_RE.finditer(raw)]
         for source in command_sources:
             source = _SHELL_COMMENT_RE.sub("", source)
+            start = fence_instructions.get(i) if in_fence else _plain_runner_start(source)
             for m in _SCRIPT_RE.finditer(source):
-                name = m.group("run") or m.group("bare")
-                # A `-`-prefixed bare token right after the package manager
-                # (`pnpm --filter x`) is a CLI flag, never a script name --
-                # true in every package manager, not just npm.
-                if m.group("bare") and name.startswith("-"):
-                    continue
-                if m.group("bare") and (name in _PM_BUILTINS or (m.group("pm") == "npm" and name not in _NPM_SCRIPT_ALIASES)):
-                    continue
-                if name in _PM_BUILTINS:
+                name = _pm_script_name(m)
+                if name is None:
                     continue
                 # `test`/`start` are `run` aliases in every package manager,
                 # so they name a script wherever they appear. Any other bare
                 # `pnpm x` / `yarn x` resolves to a script if one is declared
                 # and to a node_modules/.bin binary otherwise.
                 bare_word = bool(m.group("bare")) and name not in _NPM_SCRIPT_ALIASES
-                add("script_exists", name, i, name, "npm", explicit_run=not bare_word)
+                add("script_exists", name, i, name, "npm", explicit_run=not bare_word,
+                    instruction=m.start() == start)
             for m in _MAKE_RE.finditer(source):
-                target = _make_target(m.group("args"))
+                target = _make_target(m.group("args").split())
                 if target is not None:
-                    add("script_exists", target, i, target, "make")
+                    add("script_exists", target, i, target, "make", instruction=m.start() == start)
 
         for m in _BACKTICK_RE.finditer(raw):
             token = m.group(1).strip()

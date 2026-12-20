@@ -2,6 +2,7 @@
 
 import json
 
+import pytest
 from click.testing import CliRunner
 
 from osoji.cli import main
@@ -35,6 +36,44 @@ def test_claims_json_all_lists_every_packet(temp_dir):
     verdicts = sorted(p["verdict"] for p in data["packets"])
     assert verdicts == ["contradicted", "contradicted", "supported"]
     assert data["summary"]["contradicted"] == 2
+
+
+@pytest.mark.parametrize("ignored", [False, True])
+def test_claims_reports_make_manifest_not_indexed(temp_dir, ignored):
+    if ignored:
+        (temp_dir / "Makefile").write_text("check:\n\techo ok\n", encoding="utf-8")
+        (temp_dir / ".osojiignore").write_text("Makefile\n", encoding="utf-8")
+    (temp_dir / "package.json").write_text('{"scripts":{"check":"echo ok"}}', encoding="utf-8")
+    (temp_dir / "README.md").write_text("Run `make check`.\n", encoding="utf-8")
+    args = ["claims", str(temp_dir), "--no-gitignore", "--all"]
+    result = CliRunner().invoke(main, [*args, "--format", "json"])
+    assert result.exit_code == 0, result.output
+    (packet,) = json.loads(result.output)["packets"]
+    assert packet["claim"]["name"] == "check"
+    assert packet["verdict"] == "undecidable"
+    assert packet["claim"]["instruction"] is True
+    assert packet["manifest_not_indexed"] is True
+    assert packet["searched"] == ["**/Makefile", "**/GNUmakefile", "**/makefile"]
+    assert packet["note"] == (
+        "no Makefile among the indexed files (looked for Makefile, GNUmakefile, makefile). "
+        "Ignored and excluded paths are not indexed, so this check cannot tell whether "
+        "the command is meant for this repository."
+    )
+
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 0, result.output
+    assert f"Doc names script `check`; {packet['note']}" in result.output
+
+
+def test_inline_commands_without_manifests_are_undecidable(temp_dir):
+    (temp_dir / "README.md").write_text("Other projects use `npm test` and `make check`.\n", encoding="utf-8")
+    result = CliRunner().invoke(main, ["claims", str(temp_dir), "--no-gitignore", "--all", "--format", "json"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data["summary"]["contradicted"] == 0
+    assert [p["claim"]["name"] for p in data["packets"]] == ["test", "check"]
+    assert all(p["verdict"] == "undecidable" and p["manifest_not_indexed"] and p["claim"]["instruction"]
+               for p in data["packets"])
 
 
 def test_claims_clean_repo_exits_0(temp_dir):
