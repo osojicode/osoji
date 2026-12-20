@@ -30,6 +30,59 @@ def test_package_manager_builtins_are_not_script_claims():
     assert [c for c in claims if c.kind == "script_exists"] == []
 
 
+def test_pnpm_run_options_are_not_script_names():
+    claims = _claims("`pnpm run -r --if-present build:adapter`")
+    assert [c.name for c in claims if c.kind == "script_exists"] == []
+
+
+def test_partial_script_names_and_words_inside_assignments_are_not_instructions():
+    claims = _claims('Run `npm run build:*`, `npm run package/task` or `make MSG="first second last" work`.')
+    assert [(c.name, c.instruction) for c in claims] == [
+        ("build:", False), ("package", False), ("second", False),
+    ]
+
+
+def test_instruction_is_scoped_to_the_invocation():
+    claims = _claims('Run `rm -f out.log && make check`, `make CFLAGS="-O2 -fPIC" build` or `> npm test`.')
+    assert [(c.name, c.instruction) for c in claims] == [
+        ("check", False), ("build", True), ("test", True),
+    ]
+    assert all(c.modality == "exact" for c in claims)
+
+
+def test_only_the_invoked_runner_is_an_instruction():
+    claims = _claims("`npm run cli -- make check` and `echo npm run build`")
+    assert [(c.name, c.instruction) for c in claims] == [
+        ("cli", True), ("check", False), ("build", False),
+    ]
+
+
+def test_whole_shell_fence_must_be_runner_commands():
+    claims = _claims("""\
+        ```console
+        # local checks
+        $ make -j4 check  # parallel
+
+        > yarn run lint
+        ```
+        ~~~sh
+        make check
+        npm run lint
+        output
+        ~~~
+    """)
+    assert [(c.name, c.instruction) for c in claims] == [
+        ("check", True), ("lint", True), ("check", False), ("lint", False),
+    ]
+
+
+def test_instruction_does_not_replace_creation_modality():
+    claims = _claims("Create `src/x.ts` with `make scaffold`.")
+    assert [(c.name, c.modality, c.instruction) for c in claims] == [
+        ("scaffold", "creation", True), ("src/x.ts", "creation", False),
+    ]
+
+
 def test_extracts_make_targets():
     claims = _claims("Type `make docker-e2e` to run the suite.\n")
     assert [(c.name, c.ecosystem) for c in claims if c.kind == "script_exists"] == [("docker-e2e", "make")]

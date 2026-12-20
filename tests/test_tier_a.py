@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from osoji.claims_docs import DocClaim
 from osoji.config import Config
 from osoji.factreg import PathRegistry, ScriptRegistry
@@ -50,13 +52,135 @@ def test_missing_path_is_contradicted(temp_dir):
     assert "src/server.ts" in packet.near
 
 
-def test_script_claim_without_manifest_is_undecidable(temp_dir):
-    (temp_dir / "README.md").write_text("x\n", encoding="utf-8")
-    config = Config(root_path=temp_dir, respect_gitignore=False)
-    paths, scripts = PathRegistry.from_config(config), ScriptRegistry.from_config(config)
-    (packet,) = verify_doc_claims([_claim("script_exists", "build", "npm")], paths, scripts)
+def _assert_absent_manifest(packet: EvidencePacket, *, instruction: bool) -> None:
+    names = ["Makefile", "GNUmakefile", "makefile"] if packet.claim.ecosystem == "make" else ["package.json"]
     assert packet.verdict == "undecidable"
-    assert packet.searched == []
+    assert packet.manifest_absent
+    assert packet.searched == [f"**/{name}" for name in names]
+    assert packet.claim.instruction is instruction
+    assert f"the checkout has no {names[0]}" in packet.note
+    assert "cannot tell whether the command is meant for this repository" in packet.note
+
+
+@pytest.mark.parametrize("template", ["Run `{}`.", "```sh\n{}\n```"])
+@pytest.mark.parametrize("command", ["make check", "npm run check", "npm test", "pnpm run check", "yarn run check"])
+def test_instruction_without_manifest_lists_checked_files(temp_dir, template, command):
+    make = command == "make check"
+    files = {"package.json": '{"name":"demo"}'} if make else {"Makefile": "check:\n"}
+    (packet,) = _verify_doc(temp_dir, "README.md", template.format(command), files, kind="script_exists")
+    _assert_absent_manifest(packet, instruction=True)
+
+
+@pytest.mark.parametrize("line", [
+    "```\nThink carefully and make sure everything still passes.\n```",
+    "```\nmake check\n```",
+    "```python\nmake check\n```",
+    '```bash\nelif [ -f "Makefile" ] && grep -q "^test:" Makefile; then\n    make test\nfi\n```',
+    '```bash\nelif [ -f "Makefile" ] && grep -q "^test:" Makefile; then\n    make test 2>&1 | tail -40\nfi\n```',
+    "```sh\ncd client\nmake check\n```",
+    "```sh\ngit clone https://example.org/tool\nmake check\n```",
+    "```sh\nmake check\nMODE=fast\n```",
+    "```sh\n./configure\nmake check\n```",
+    "```sh\ncmake .\nmake check\n```",
+    "```sh\nmake check\nnpm run build --prefix client\n```",
+    "Run `rm -f out.log && make check`.",
+    "Run `make check | tee out`.",
+    "Run `make check > out`.",
+    "Run `make check && echo done`.",
+    "Run `cd ../tool && npm run build`.",
+    "Run `npm run build;echo done`.",
+])
+def test_absence_cannot_refute_non_instructions(temp_dir, line):
+    packets = _verify_doc(temp_dir, "README.md", line, {"client/index.ts": ""}, kind="script_exists")
+    assert packets
+    for packet in packets:
+        _assert_absent_manifest(packet, instruction=False)
+
+
+@pytest.mark.parametrize("command", [
+    "make -f rules.mk check", "make -frules.mk check", "make -Cclient check", "make -sCclient check",
+    "make --file=rules.mk check", "make --makefile rules.mk check", "make check --directory client",
+    "npm run check --prefix client", "pnpm run check -C client", "pnpm run check --dir=client",
+    "yarn run check --cwd client", "npm run check --workspace=client", "npm run check -w client",
+    "npm run check --workspaces", "pnpm run check --filter client", "pnpm run check -Fclient",
+])
+def test_runner_selectors_are_not_instructions(temp_dir, command):
+    (packet,) = _verify_doc(temp_dir, "README.md", f"`{command}`", {}, kind="script_exists")
+    assert packet.claim.name == "check"
+    _assert_absent_manifest(packet, instruction=False)
+
+
+@pytest.mark.parametrize("command", [
+    'make CFLAGS="-O2 -fPIC" build', "npm run cli -- --help", "npm run cli -- --version",
+    "npm run cli -- --prefix client", "make -j4 check", "npm run check --filtering",
+])
+def test_runner_arguments_do_not_redirect_the_command(temp_dir, command):
+    (packet,) = _verify_doc(temp_dir, "README.md", f"`{command}`", {}, kind="script_exists")
+    _assert_absent_manifest(packet, instruction=True)
+
+
+def test_plain_instruction_defaults_to_false(temp_dir):
+    config = Config(root_path=temp_dir, respect_gitignore=False)
+    claim = _claim("script_exists", "build", "npm")
+    (packet,) = verify_doc_claims([claim], PathRegistry.from_config(config), ScriptRegistry.from_config(config))
+    _assert_absent_manifest(packet, instruction=False)
+
+
+def test_headings_and_prose_do_not_change_instructions(temp_dir):
+    doc = """# The Widget Project
+
+Run `make check`.
+In your checkout, run `make check`.
+Run `make lint` before pushing upstream.
+Build the project's docs with `make docs`.
+## CD pipeline
+Run `make deploy`.
+## External project
+
+### Building
+
+```sh
+make check
+```
+## Local checks
+Run `make check`.
+"""
+    packets = _verify_doc(temp_dir, "README.md", doc, {"package.json": '{"scripts":{"check":"vitest"}}'},
+                          kind="script_exists")
+    assert [p.claim.name for p in packets] == ["check", "check", "lint", "docs", "deploy", "check", "check"]
+    for packet in packets:
+        _assert_absent_manifest(packet, instruction=True)
+
+
+def test_indexed_manifest_decides_even_non_instructions(temp_dir):
+    doc = "```sh\ncd client\nmake check\nmake chek\n```\n```\nmake sure\n```"
+    files = {"client/GNUmakefile": "check:\n\techo ok\n", ".github/Makefile": "chek:\n"}
+    found, missing, prose = _verify_doc(temp_dir, "README.md", doc, files, kind="script_exists")
+    assert not any(p.claim.instruction for p in (found, missing, prose))
+    assert found.verdict == "supported"
+    assert found.locations[0].path == "client/GNUmakefile"
+    assert missing.verdict == prose.verdict == "contradicted"
+    assert missing.namespace == "scripts"
+    assert missing.searched == ["client/GNUmakefile#targets"]
+    assert missing.near == ["check"]
+    assert missing.locations == [] and missing.note == ""
+    assert prose.claim.name == "sure"
+
+
+@pytest.mark.parametrize("runner", ["pnpm", "yarn"])
+def test_bare_word_without_package_json_reports_absence(temp_dir, runner):
+    (packet,) = _verify_doc(temp_dir, "README.md", f"`{runner} check`", {}, kind="script_exists")
+    _assert_absent_manifest(packet, instruction=True)
+    assert packet.near == []
+
+
+def test_unreadable_makefile_does_not_mark_manifest_absent(temp_dir):
+    (temp_dir / "Makefile").write_bytes(b"check:\n\t@echo \xff\n")
+    (packet,) = _verify_doc(temp_dir, "README.md", "Run `make check`.", {}, kind="script_exists")
+    assert packet.verdict == "undecidable"
+    assert not packet.manifest_absent
+    assert "manifest_absent" not in packet.to_dict()
+    assert packet.note == "could not read Makefile"
 
 
 def test_packet_serializes_to_plain_dict(temp_dir):
@@ -190,7 +314,7 @@ def test_bare_alias_word_is_still_contradicted_when_no_script_declares_it(temp_d
 # --- rulings fix wave: doc-relative resolution --------------------------------
 
 
-def _verify_doc(temp_dir, doc_path, line, files):
+def _verify_doc(temp_dir, doc_path, line, files, kind="path_exists"):
     """Write `files` under temp_dir, then run the real extract -> verify pipeline."""
     from osoji.claims_docs import extract_doc_claims
 
@@ -200,7 +324,7 @@ def _verify_doc(temp_dir, doc_path, line, files):
         p.write_text(content, encoding="utf-8")
     config = Config(root_path=temp_dir, respect_gitignore=False)
     paths, scripts = PathRegistry.from_config(config), ScriptRegistry.from_config(config)
-    claims = [c for c in extract_doc_claims(doc_path, line) if c.kind == "path_exists"]
+    claims = [c for c in extract_doc_claims(doc_path, line) if c.kind == kind]
     return verify_doc_claims(claims, paths, scripts)
 
 

@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from osoji.config import Config
 from osoji.factreg import PathRegistry
 
@@ -127,14 +129,39 @@ def test_script_registry_survives_pyproject_where_project_is_not_a_table(temp_di
     assert reg.exists("demo-cli", "python").found is False
 
 
-def test_script_registry_is_undecidable_when_no_manifest_of_that_ecosystem_exists(temp_dir):
+@pytest.mark.parametrize(("eco", "names"), [
+    ("make", ["Makefile", "GNUmakefile", "makefile"]),
+    ("npm", ["package.json"]),
+    ("python", ["pyproject.toml"]),
+])
+def test_script_registry_reports_absent_manifest(temp_dir, eco, names):
     config = _repo(temp_dir, {"README.md": "# no manifests\n"})
     reg = ScriptRegistry.from_config(config)
 
-    answer = reg.exists("build", "npm")
+    answer = reg.exists("build", eco)
+    assert not answer.found and not answer.complete
+    assert answer.manifest_absent
+    assert answer.searched == [f"**/{name}" for name in names]
+    assert names[0] in answer.note and "checkout" in answer.note
+    assert reg.manifests == []
+
+
+@pytest.mark.parametrize("eco", [None, "unknown"])
+def test_empty_script_registry_needs_a_known_ecosystem(temp_dir, eco):
+    reg = ScriptRegistry.from_config(_repo(temp_dir, {}))
+    answer = reg.exists("build", eco)
     assert answer.found is False
     assert answer.complete is False
     assert answer.searched == []
+    assert not answer.manifest_absent
+
+
+def test_unreadable_manifest_is_not_absent(temp_dir):
+    (temp_dir / "Makefile").write_bytes(b"check:\n\t@echo \xff\n")
+    answer = ScriptRegistry.from_config(_repo(temp_dir, {})).exists("check", "make")
+    assert not answer.complete
+    assert answer.note == "could not read Makefile"
+    assert answer.searched == ["Makefile#targets"]
 
 
 def test_script_registry_any_ecosystem_lookup(temp_dir):

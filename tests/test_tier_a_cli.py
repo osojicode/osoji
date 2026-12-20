@@ -37,6 +37,37 @@ def test_claims_json_all_lists_every_packet(temp_dir):
     assert data["summary"]["contradicted"] == 2
 
 
+def test_claims_reports_missing_make_manifest(temp_dir):
+    (temp_dir / "package.json").write_text('{"scripts":{"check":"echo ok"}}', encoding="utf-8")
+    (temp_dir / "README.md").write_text("Run `make check`.\n", encoding="utf-8")
+    args = ["claims", str(temp_dir), "--no-gitignore", "--all"]
+    result = CliRunner().invoke(main, [*args, "--format", "json"])
+    assert result.exit_code == 0, result.output
+    (packet,) = json.loads(result.output)["packets"]
+    assert packet["claim"]["name"] == "check"
+    assert packet["verdict"] == "undecidable"
+    assert packet["claim"]["instruction"] is True
+    assert packet["manifest_absent"] is True
+    assert packet["searched"] == ["**/Makefile", "**/GNUmakefile", "**/makefile"]
+    assert "cannot tell whether the command is meant for this repository" in packet["note"]
+
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 0, result.output
+    assert ("Doc names script `check`; the checkout has no Makefile (looked for Makefile, GNUmakefile, makefile), "
+            "so this check cannot tell whether the command is meant for this repository.") in result.output
+
+
+def test_inline_commands_without_manifests_are_undecidable(temp_dir):
+    (temp_dir / "README.md").write_text("Other projects use `npm test` and `make check`.\n", encoding="utf-8")
+    result = CliRunner().invoke(main, ["claims", str(temp_dir), "--no-gitignore", "--all", "--format", "json"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data["summary"]["contradicted"] == 0
+    assert [p["claim"]["name"] for p in data["packets"]] == ["test", "check"]
+    assert all(p["verdict"] == "undecidable" and p["manifest_absent"] and p["claim"]["instruction"]
+               for p in data["packets"])
+
+
 def test_claims_clean_repo_exits_0(temp_dir):
     (temp_dir / "package.json").write_text(json.dumps({"scripts": {"build": "tsc"}}), encoding="utf-8")
     (temp_dir / "README.md").write_text("Run `npm run build`.\n", encoding="utf-8")

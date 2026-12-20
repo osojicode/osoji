@@ -31,9 +31,12 @@ class EvidencePacket:
     # the case rather than on the claim kind alone (code claims); None lets
     # the audit grade by kind.
     grade: tuple[str, float] | None = None
+    manifest_absent: bool = False
 
     def to_dict(self) -> dict:
         d = asdict(self)
+        if not self.manifest_absent:
+            del d["manifest_absent"]
         d["claim"] = asdict(self.claim)
         d["locations"] = [asdict(l) for l in self.locations]
         return d
@@ -182,7 +185,7 @@ def verify_doc_claims(
             continue
         if claim.kind == "script_exists":
             answer = scripts.exists(claim.name, claim.ecosystem)
-            if not claim.explicit_run and not answer.found:
+            if not claim.explicit_run and not answer.found and not answer.manifest_absent:
                 # A bare `pnpm x` / `yarn x` runs a node_modules/.bin binary
                 # when no script `x` is declared, and the registry indexes
                 # manifests, not installed binaries -- so "not declared" is
@@ -195,15 +198,16 @@ def verify_doc_claims(
                 continue
         else:
             continue
-        # A registry that knows *why* it cannot answer says so itself; the
-        # fallback covers the script registry's "no manifest at all" case.
         note = answer.note
-        if not note and not answer.complete:
+        if answer.manifest_absent:
+            note += ", so this check cannot tell whether the command is meant for this repository."
+        elif not note and not answer.complete:
             note = "no manifest of this ecosystem in the tree; absence cannot be established"
         packets.append(EvidencePacket(
             claim=claim, verdict=_verdict(answer), namespace=answer.namespace,
             searched=list(answer.searched), locations=list(answer.locations),
             near=list(answer.near), index_revision=index_revision, note=note,
+            manifest_absent=answer.manifest_absent,
         ))
     return packets
 

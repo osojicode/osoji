@@ -41,6 +41,7 @@ class RegistryAnswer:
     # words. An incomplete answer is a statement about the index, not about
     # the world, and the caller has to be able to say which.
     note: str = ""
+    manifest_absent: bool = False
 
 
 def _norm_rel(p: str) -> str:
@@ -432,12 +433,13 @@ class ScriptRegistry:
             if osojiignore and _matches_ignore(relative, osojiignore):
                 continue
             rel = _norm_rel(str(relative))
+            label = f"{rel}#scripts" if eco in ("npm", "python") else f"{rel}#targets"
+            manifests.setdefault(eco, []).append(label)
             try:
                 content = p.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
+                incomplete.setdefault(eco, f"could not read {rel}")
                 continue
-            label = f"{rel}#scripts" if eco in ("npm", "python") else f"{rel}#targets"
-            manifests.setdefault(eco, []).append(label)
             for name, loc in _PARSERS[eco](content, rel):
                 entries.setdefault(eco, {}).setdefault(name, []).append(loc)
             if eco == "make" and _MAKE_INCLUDE_RE.search(content):
@@ -452,7 +454,12 @@ class ScriptRegistry:
         ecos = [ecosystem] if ecosystem else sorted(self._entries) or sorted(self._manifests)
         searched = [label for eco in ecos for label in self._manifests.get(eco, [])]
         if not searched:
-            return RegistryAnswer(name=name, found=False, namespace=self.namespace, searched=[], complete=False)
+            names = [filename for filename, eco in _ECOSYSTEM_BY_MANIFEST.items() if eco == ecosystem]
+            return RegistryAnswer(
+                name=name, found=False, namespace=self.namespace, complete=False,
+                searched=[f"**/{filename}" for filename in names], manifest_absent=bool(names),
+                note=f"the checkout has no {names[0]} (looked for {', '.join(names)})" if names else "",
+            )
         locations = [loc for eco in ecos for loc in self._entries.get(eco, {}).get(name, [])]
         universe = sorted({n for eco in ecos for n in self._entries.get(eco, {})})
         if not locations:
