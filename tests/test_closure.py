@@ -228,7 +228,21 @@ def test_verify_snapshot_without_current_errors(tmp_path):
     assert result.exit_code != 0
 
 
-def test_verify_json_output_and_exit_code(tmp_path):
+@pytest.mark.parametrize("options", [[], ["-q"]], ids=["default", "quiet"])
+def test_verify_snapshot_rejects_json_before_copying(tmp_path, options):
+    _write_result(tmp_path, [])
+    result = CliRunner().invoke(
+        main, [*options, "verify", str(tmp_path), "--snapshot", "--format", "json"]
+    )
+
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert "Cannot use --snapshot and --format json together" in result.stderr
+    assert not (tmp_path / ".osoji" / "audit-baseline.json").exists()
+
+
+@pytest.mark.parametrize("options", [[], ["-v"]], ids=["default", "verbose"])
+def test_verify_json_output_and_exit_code(tmp_path, options):
     runner = CliRunner()
     # baseline: one finding; current: still open -> exit 1
     _write_result(
@@ -239,9 +253,9 @@ def test_verify_json_output_and_exit_code(tmp_path):
     _write_result(
         tmp_path, [_issue("a.py", "debris", "L9-9: thing", finding_id="X")]
     )
-    result = runner.invoke(main, ["verify", str(tmp_path), "--format", "json"])
-    assert result.exit_code == 1
-    payload = json.loads(result.output)
+    result = runner.invoke(main, [*options, "verify", str(tmp_path), "--format", "json"])
+    assert result.exit_code == 1, result.stderr
+    payload = json.loads(result.stdout)
     assert payload["schema"] == "closure-diff/1"
     assert [r["finding_id"] for r in payload["still_open"]] == ["X"]
 

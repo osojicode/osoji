@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Callable
 
 from .config import Config, SHADOW_DIR
+from .diagnostics import diagnostic
 from .evidence_builders import BuildContext, _scanner_meta
 from .facts import FactsDB
 from .findings import Finding
@@ -319,7 +320,7 @@ async def detect_orphaned_files_async(
     signatures = _load_signatures(config)
 
     if not all_symbols:
-        print("  [skip] No symbols data found.", flush=True)
+        diagnostic("  [skip] No symbols data found.")
         return [], 0
 
     sig_by_path = {s["path"]: s for s in signatures}
@@ -327,7 +328,7 @@ async def detect_orphaned_files_async(
     # Phase 1: Import edges
     adjacency = _build_import_edges(all_symbols, config)
     all_files = set(adjacency.keys())
-    print(f"  Built import graph: {len(all_files)} files, {sum(len(v) for v in adjacency.values()) // 2} edges", flush=True)
+    diagnostic(f"  Built import graph: {len(all_files)} files, {sum(len(v) for v in adjacency.values()) // 2} edges")
 
     if not all_files:
         return [], 0
@@ -349,19 +350,19 @@ async def detect_orphaned_files_async(
         entry_points = await _identify_entry_points_async(
             provider, all_sigs, config,
         )
-        print(f"  Small model identified {len(entry_points)} entry point(s)", flush=True)
+        diagnostic(f"  Small model identified {len(entry_points)} entry point(s)")
     except Exception as e:
-        print(f"  [warn] Small model entry point identification failed, using heuristics: {e}", flush=True)
+        diagnostic(f"  [warn] Small model entry point identification failed, using heuristics: {e}")
         entry_points = _identify_entry_points_heuristic(all_sigs)
-        print(f"  Heuristic identified {len(entry_points)} entry point(s)", flush=True)
+        diagnostic(f"  Heuristic identified {len(entry_points)} entry point(s)")
 
     if not entry_points:
-        print("  [warn] No entry points identified, skipping orphan detection.", flush=True)
+        diagnostic("  [warn] No entry points identified, skipping orphan detection.")
         return [], 0
 
     # Phase 3: First BFS
     orphan_candidates_1 = find_orphans(adjacency, entry_points)
-    print(f"  After import-edge BFS: {len(orphan_candidates_1)} disconnected file(s)", flush=True)
+    diagnostic(f"  After import-edge BFS: {len(orphan_candidates_1)} disconnected file(s)")
 
     if not orphan_candidates_1:
         return [], 0
@@ -378,15 +379,15 @@ async def detect_orphaned_files_async(
         for src, tgt in relationships:
             adjacency.setdefault(src, set()).add(tgt)
             adjacency.setdefault(tgt, set()).add(src)
-        print(f"  Small model identified {len(relationships)} semantic relationship(s)", flush=True)
+        diagnostic(f"  Small model identified {len(relationships)} semantic relationship(s)")
     except Exception as e:
-        print(f"  [warn] Small model relationship identification failed: {e}", flush=True)
+        diagnostic(f"  [warn] Small model relationship identification failed: {e}")
         relationships = []
 
     # Phase 5: Second BFS with semantic edges
     if relationships:
         orphan_candidates_2 = find_orphans(adjacency, entry_points)
-        print(f"  After semantic-edge BFS: {len(orphan_candidates_2)} orphan candidate(s)", flush=True)
+        diagnostic(f"  After semantic-edge BFS: {len(orphan_candidates_2)} orphan candidate(s)")
     else:
         orphan_candidates_2 = orphan_candidates_1
 
@@ -436,7 +437,7 @@ class OrphanedFilesAnalyzer(JunkAnalyzer):
         """Sync wrapper — requires symbols data."""
         symbols_dir = config.root_path / SHADOW_DIR / "symbols"
         if not symbols_dir.exists():
-            print("  [skip] No symbols data found. Run 'osoji shadow .' first.", flush=True)
+            diagnostic("  [skip] No symbols data found. Run 'osoji shadow .' first.")
             return JunkAnalysisResult(findings=[], total_candidates=0, analyzer_name=self.name)
 
         async def _run() -> JunkAnalysisResult:

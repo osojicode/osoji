@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Callable
 
 from .config import ANTHROPIC_MODEL_SMALL, Config, SHADOW_DIR
+from .diagnostics import diagnostic
 from .evidence_builders import BuildContext, _scanner_meta
 from .facts import FactsDB
 from .findings import Finding
@@ -636,10 +637,10 @@ async def detect_dead_deps_async(
     """
     manifests = discover_manifests(config)
     if not manifests:
-        print("  [skip] No manifest files found.", flush=True)
+        diagnostic("  [skip] No manifest files found.")
         return [], 0
 
-    print(f"  Found {len(manifests)} manifest file(s)", flush=True)
+    diagnostic(f"  Found {len(manifests)} manifest file(s)")
 
     # Parse all manifests
     all_candidates: list[DependencyCandidate] = []
@@ -656,10 +657,10 @@ async def detect_dead_deps_async(
         all_candidates.extend(parsed)
 
     if not all_candidates:
-        print("  No dependencies found in manifests.", flush=True)
+        diagnostic("  No dependencies found in manifests.")
         return [], 0
 
-    print(f"  Found {len(all_candidates)} dependency(ies) across all manifests", flush=True)
+    diagnostic(f"  Found {len(all_candidates)} dependency(ies) across all manifests")
 
     # --- LLM import name resolution ---
     # Collect packages not already in cache
@@ -687,9 +688,9 @@ async def detect_dead_deps_async(
                 if cand.package_name in llm_resolved:
                     cand.import_names = llm_resolved[cand.package_name]
 
-            print(f"  LLM resolved import names for {len(llm_resolved)}/{len(to_resolve)} package(s)", flush=True)
+            diagnostic(f"  LLM resolved import names for {len(llm_resolved)}/{len(to_resolve)} package(s)")
         except Exception as e:
-            print(f"  [warn] LLM import resolution failed, using heuristic: {e}", flush=True)
+            diagnostic(f"  [warn] LLM import resolution failed, using heuristic: {e}")
 
     # Scan imports
     scan_imports(config, all_candidates)
@@ -707,10 +708,9 @@ async def detect_dead_deps_async(
             continue
         pre_filtered.append(cand)
 
-    print(
+    diagnostic(
         f"  {len(pre_filtered)} zero-import candidate(s) after pre-filter "
         f"(from {len(all_candidates)} total, {len(zero_import)} zero-import)",
-        flush=True,
     )
 
     if not pre_filtered:
@@ -733,13 +733,12 @@ async def detect_dead_deps_async(
                 )
                 genuine_candidates.extend(genuine)
         except Exception as e:
-            print(f"  [warn] Small-model classification failed for {manifest_path}, sending all to medium model: {e}", flush=True)
+            diagnostic(f"  [warn] Small-model classification failed for {manifest_path}, sending all to medium model: {e}")
             genuine_candidates.extend(cands)
 
-    print(
+    diagnostic(
         f"  {len(genuine_candidates)} genuine candidate(s) for medium-model verification "
         f"(small model filtered {len(pre_filtered) - len(genuine_candidates)})",
-        flush=True,
     )
 
     if not genuine_candidates:

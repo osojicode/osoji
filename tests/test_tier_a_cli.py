@@ -1,6 +1,7 @@
 """osoji claims: zero-LLM Tier A entry point."""
 
 import json
+import subprocess
 
 import pytest
 from click.testing import CliRunner
@@ -36,6 +37,47 @@ def test_claims_json_all_lists_every_packet(temp_dir):
     verdicts = sorted(p["verdict"] for p in data["packets"])
     assert verdicts == ["contradicted", "contradicted", "supported"]
     assert data["summary"]["contradicted"] == 2
+
+
+@pytest.mark.parametrize("options", [[], ["--code"]], ids=["docs", "code"])
+def test_claims_json_with_git_discovery(tmp_path, options):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "main.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text("See `main.py`.\n", encoding="utf-8")
+    args = ["claims", "--all", "--format", "json", *options, str(tmp_path)]
+    result = CliRunner().invoke(main, args)
+
+    assert result.exit_code == 0, result.stderr
+    assert json.loads(result.stdout)["summary"]["contradicted"] == 0
+    assert "Running git ls-files" in result.stderr
+    assert "Git returned" in result.stderr
+
+
+def test_quiet_claims_json_suppresses_git_progress(tmp_path):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    result = CliRunner().invoke(main, ["-q", "claims", str(tmp_path), "--format", "json"])
+    assert result.exit_code == 0, result.stderr
+    assert json.loads(result.stdout)["packets"] == []
+    assert result.stderr == ""
+
+
+def test_audit_json_with_progress_and_ignore_warning(tmp_path):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "vendor").mkdir()
+    (tmp_path / "vendor" / "lib.py").write_text("", encoding="utf-8")
+    (tmp_path / "worker.py").write_text("x = 1\n", encoding="utf-8")
+    result = CliRunner().invoke(main, [
+        "audit", str(tmp_path), "--format", "json", "--doc-claims",
+        "--junk", "--obligations", "--no-fix", "--exclude", "doc-analysis",
+    ])
+
+    assert result.exit_code == 0, result.stderr
+    assert json.loads(result.stdout)["passed"] is True
+    assert "Checking shadow documentation" in result.stderr
+    assert "Scanned" in result.stderr
+    assert "matched default ignore patterns" in result.stderr
+    assert "[skip] No symbols data found" in result.stderr
+    assert "[skip] No CI/CD configuration files found" in result.stderr
 
 
 @pytest.mark.parametrize("ignored", [False, True])

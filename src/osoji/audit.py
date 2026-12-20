@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import Config, SHADOW_DIR
+from .diagnostics import diagnostic
 from .diff import get_diff_files
 from .findings import Finding
 from .hasher import is_findings_current
@@ -175,7 +176,7 @@ def _emit(config: Config, message: str = "", *, end: str = "\n") -> None:
 
     if config.quiet:
         return
-    print(message, end=end, flush=True)
+    diagnostic(message, end=end)
 
 
 def _record_degradation(config: Config, phase: str, exc: Exception) -> None:
@@ -256,9 +257,9 @@ def _make_progress_default(config: Config, rate_limiter=None):
             tok_str = _format_tokens_short(in_tok, out_tok)
             if tok_str:
                 tok_str = f" {tok_str}"
-        print(f"\r  [{completed}/{total}] {pct:.0f}%{tok_str} {symbol} {relative.name}\033[K", end="", flush=True)
+        diagnostic(f"\r  [{completed}/{total}] {pct:.0f}%{tok_str} {symbol} {relative.name}\033[K", end="")
         if completed == total:
-            print()
+            diagnostic()
     return progress
 
 
@@ -281,7 +282,7 @@ def _make_progress_verbose(config: Config, rate_limiter=None):
             tok_str = _format_tokens_short(in_tok, out_tok)
             if tok_str:
                 tok_str = f" {tok_str}"
-        print(f"  {symbol}{tok_str} {relative}", flush=True)
+        diagnostic(f"  {symbol}{tok_str} {relative}")
     return progress
 
 
@@ -1225,14 +1226,14 @@ async def _run_phase4_async(config, rate_limiter, enabled_flags, progress_cb, ve
             cicd_files = discover_cicd_files(config)
             if not cicd_files:
                 if not config.quiet:
-                    print("  [skip] No CI/CD configuration files found.", flush=True)
+                    diagnostic("  [skip] No CI/CD configuration files found.")
                 continue
             tasks.append((analyzer, {"cicd_files": cicd_files}))
         else:
             # Other analyzers require symbols data
             if not symbols_dir.exists():
                 if not config.quiet:
-                    print(f"  [skip] No symbols data found. Run 'osoji shadow .' first.", flush=True)
+                    diagnostic(f"  [skip] No symbols data found. Run 'osoji shadow .' first.")
                 continue
             tasks.append((analyzer, {}))
 

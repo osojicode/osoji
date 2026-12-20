@@ -12,6 +12,7 @@ from typing import Callable
 
 from .async_utils import gather_with_buffer
 from .config import Config
+from .diagnostics import diagnostic
 from .evidence_builders import BuildContext, _scanner_meta
 from .facts import FactsDB
 from .findings import Finding
@@ -144,10 +145,10 @@ async def detect_dead_plumbing_async(
     # Step 1: Find schema files
     schema_files = load_files_by_role(config, "schema")
     if not schema_files:
-        print("  [skip] No schema files found. Run 'osoji shadow . --force' to classify files.", flush=True)
+        diagnostic("  [skip] No schema files found. Run 'osoji shadow . --force' to classify files.")
         return [], 0
 
-    print(f"  Found {len(schema_files)} schema file(s)", flush=True)
+    diagnostic(f"  Found {len(schema_files)} schema file(s)")
 
     # Step 2: Extract obligations from each schema file (Phase A) — parallel
     async def extract_one(source_path: str) -> list[ConfigObligation]:
@@ -168,7 +169,7 @@ async def detect_dead_plumbing_async(
             )
             return obligations
         except Exception as e:
-            print(f"  [error] extracting obligations from {source_path}: {e}", flush=True)
+            diagnostic(f"  [error] extracting obligations from {source_path}: {e}")
             return []
 
     extraction_results = await gather_with_buffer(
@@ -179,10 +180,10 @@ async def detect_dead_plumbing_async(
         all_obligations.extend(obligations)
 
     if not all_obligations:
-        print("  No obligation-bearing fields found in schema files.", flush=True)
+        diagnostic("  No obligation-bearing fields found in schema files.")
         return [], 0
 
-    print(f"  Found {len(all_obligations)} obligation-bearing field(s)", flush=True)
+    diagnostic(f"  Found {len(all_obligations)} obligation-bearing field(s)")
 
     # Step 3: Build claims and decide actuation through unified Triage
     findings = [finding_from_config_obligation(o) for o in all_obligations]

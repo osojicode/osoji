@@ -124,13 +124,17 @@ def _ast_dead_symbol_env(temp_dir):
 
 
 @pytest.mark.asyncio
-async def test_ast_clean_zero_confirms_without_llm(temp_dir):
+async def test_ast_clean_zero_confirms_without_llm(temp_dir, capsys):
     config = Config(root_path=temp_dir, respect_gitignore=False)
     _ast_dead_symbol_env(temp_dir)
     provider = FakeProvider()
 
     result = await DeadCodeAnalyzer().analyze_async(provider, config)
 
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "AST-proven dead" in captured.err
+    assert "zero-reference symbol(s)" in captured.err
     assert provider.calls == 0
     assert [f.name for f in result.findings] == ["dead_func"]
     assert result.findings[0].confidence_source == "ast_proven"

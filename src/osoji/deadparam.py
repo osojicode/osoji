@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Callable
 
 from .config import Config, SHADOW_DIR
+from .diagnostics import diagnostic
 from .evidence_builders import BuildContext, _scanner_meta
 from .facts import FactsDB
 from .findings import Finding
@@ -269,10 +270,9 @@ async def detect_dead_params_async(
     for c in candidates:
         by_func.setdefault((c.source_path, c.function_name), []).append(c)
 
-    print(
+    diagnostic(
         f"  Found {len(candidates)} optional parameter(s) across "
         f"{len(by_func)} function(s) for Triage",
-        flush=True,
     )
 
     if not candidates:

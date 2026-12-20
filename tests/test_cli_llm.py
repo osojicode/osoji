@@ -1,11 +1,60 @@
 """Tests for provider/model CLI options on LLM-backed commands."""
 
 import json
+import subprocess
 
+import pytest
 from click.testing import CliRunner
 
 from osoji.cli import main
-from osoji.config import LOCAL_CONFIG_FILENAME
+from osoji.config import Config, LOCAL_CONFIG_FILENAME
+from osoji.hasher import compute_file_hash
+
+
+def test_shadow_dry_run_streams(tmp_path):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    source = tmp_path / "main.py"
+    source.write_text("x = 1\n", encoding="utf-8")
+    shadow = Config(root_path=tmp_path).shadow_path_for(source)
+    shadow.parent.mkdir(parents=True)
+    shadow.write_text(f"@source-hash: {compute_file_hash(source)}\n", encoding="utf-8")
+
+    args = ["shadow", "--dry-run", str(tmp_path)]
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout.startswith(f"Dry run for: {tmp_path.resolve()}")
+    for label in (
+        "Impl hash:", "Total source files: 1", "Would generate: 1", "impl-only stale: 1",
+        "Already cached:", "Directories:", "Estimated tokens", "Input:", "Output:", "Estimated cost:",
+    ):
+        assert label in result.stdout
+    assert "Osoji config resolution" in result.stderr
+    assert "Scanned" in result.stderr
+
+    quiet = CliRunner().invoke(main, ["-q", *args])
+    assert quiet.exit_code == 0, quiet.stderr
+    assert quiet.stdout == quiet.stderr == ""
+
+
+def test_shadow_dry_run_empty_project(tmp_path):
+    result = CliRunner().invoke(main, ["shadow", "--dry-run", "--no-gitignore", str(tmp_path)])
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout.strip() == "No source files found to process."
+    assert "Osoji config resolution" in result.stderr
+
+
+def test_stats_streams(tmp_path):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "main.py").write_text("x = 1\n", encoding="utf-8")
+    # This provider uses the offline token estimator.
+    result = CliRunner().invoke(main, ["stats", str(tmp_path), "--provider", "openai"])
+
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout.startswith("=" * 60 + "\nOSOJI TOKEN STATISTICS")
+    assert "Gathering token statistics..." not in result.stdout
+    assert "Osoji config resolution" in result.stderr
+    assert "Gathering token statistics..." in result.stderr
+    assert "Scanned" in result.stderr
 
 
 def test_shadow_help_shows_provider_and_model_options():
@@ -173,7 +222,8 @@ def test_diff_cli_flags_override_env(monkeypatch):
     assert captured == {"provider": "openai", "model": "gpt-4.1-mini"}
 
 
-def test_audit_json_includes_config_snapshot(tmp_path):
+@pytest.mark.parametrize("options", [[], ["-v"]], ids=["default", "verbose"])
+def test_audit_json_includes_config_snapshot(tmp_path, options):
     runner = CliRunner()
     audit_json = {
         "passed": True,
@@ -198,9 +248,9 @@ def test_audit_json_includes_config_snapshot(tmp_path):
         encoding="utf-8",
     )
 
-    result = runner.invoke(main, ["report", str(tmp_path), "--format", "json"])
+    result = runner.invoke(main, [*options, "report", str(tmp_path), "--format", "json"])
 
-    assert result.exit_code == 0
-    payload = json.loads(result.output)
+    assert result.exit_code == 0, result.stderr
+    payload = json.loads(result.stdout)
     assert payload["config"]["provider"]["value"] == "openai"
     assert payload["config"]["models"]["large"]["value"] == "gpt-5.4"
