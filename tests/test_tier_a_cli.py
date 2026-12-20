@@ -2,6 +2,7 @@
 
 import json
 
+import pytest
 from click.testing import CliRunner
 
 from osoji.cli import main
@@ -37,7 +38,11 @@ def test_claims_json_all_lists_every_packet(temp_dir):
     assert data["summary"]["contradicted"] == 2
 
 
-def test_claims_reports_missing_make_manifest(temp_dir):
+@pytest.mark.parametrize("ignored", [False, True])
+def test_claims_reports_make_manifest_not_indexed(temp_dir, ignored):
+    if ignored:
+        (temp_dir / "Makefile").write_text("check:\n\techo ok\n", encoding="utf-8")
+        (temp_dir / ".osojiignore").write_text("Makefile\n", encoding="utf-8")
     (temp_dir / "package.json").write_text('{"scripts":{"check":"echo ok"}}', encoding="utf-8")
     (temp_dir / "README.md").write_text("Run `make check`.\n", encoding="utf-8")
     args = ["claims", str(temp_dir), "--no-gitignore", "--all"]
@@ -47,14 +52,17 @@ def test_claims_reports_missing_make_manifest(temp_dir):
     assert packet["claim"]["name"] == "check"
     assert packet["verdict"] == "undecidable"
     assert packet["claim"]["instruction"] is True
-    assert packet["manifest_absent"] is True
+    assert packet["manifest_not_indexed"] is True
     assert packet["searched"] == ["**/Makefile", "**/GNUmakefile", "**/makefile"]
-    assert "cannot tell whether the command is meant for this repository" in packet["note"]
+    assert packet["note"] == (
+        "no Makefile among the indexed files (looked for Makefile, GNUmakefile, makefile). "
+        "Ignored and excluded paths are not indexed, so this check cannot tell whether "
+        "the command is meant for this repository."
+    )
 
     result = CliRunner().invoke(main, args)
     assert result.exit_code == 0, result.output
-    assert ("Doc names script `check`; the checkout has no Makefile (looked for Makefile, GNUmakefile, makefile), "
-            "so this check cannot tell whether the command is meant for this repository.") in result.output
+    assert f"Doc names script `check`; {packet['note']}" in result.output
 
 
 def test_inline_commands_without_manifests_are_undecidable(temp_dir):
@@ -64,7 +72,7 @@ def test_inline_commands_without_manifests_are_undecidable(temp_dir):
     data = json.loads(result.output)
     assert data["summary"]["contradicted"] == 0
     assert [p["claim"]["name"] for p in data["packets"]] == ["test", "check"]
-    assert all(p["verdict"] == "undecidable" and p["manifest_absent"] and p["claim"]["instruction"]
+    assert all(p["verdict"] == "undecidable" and p["manifest_not_indexed"] and p["claim"]["instruction"]
                for p in data["packets"])
 
 

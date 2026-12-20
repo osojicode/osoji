@@ -134,15 +134,15 @@ def test_script_registry_survives_pyproject_where_project_is_not_a_table(temp_di
     ("npm", ["package.json"]),
     ("python", ["pyproject.toml"]),
 ])
-def test_script_registry_reports_absent_manifest(temp_dir, eco, names):
+def test_script_registry_reports_manifest_not_indexed(temp_dir, eco, names):
     config = _repo(temp_dir, {"README.md": "# no manifests\n"})
     reg = ScriptRegistry.from_config(config)
 
     answer = reg.exists("build", eco)
     assert not answer.found and not answer.complete
-    assert answer.manifest_absent
+    assert answer.manifest_not_indexed
     assert answer.searched == [f"**/{name}" for name in names]
-    assert names[0] in answer.note and "checkout" in answer.note
+    assert f"no {names[0]} among the indexed files" in answer.note
     assert reg.manifests == []
 
 
@@ -153,15 +153,38 @@ def test_empty_script_registry_needs_a_known_ecosystem(temp_dir, eco):
     assert answer.found is False
     assert answer.complete is False
     assert answer.searched == []
-    assert not answer.manifest_absent
+    assert not answer.manifest_not_indexed
 
 
-def test_unreadable_manifest_is_not_absent(temp_dir):
+def test_unreadable_manifest_is_indexed(temp_dir):
     (temp_dir / "Makefile").write_bytes(b"check:\n\t@echo \xff\n")
     answer = ScriptRegistry.from_config(_repo(temp_dir, {})).exists("check", "make")
+    assert not answer.manifest_not_indexed and not answer.found
     assert not answer.complete
     assert answer.note == "could not read Makefile"
     assert answer.searched == ["Makefile#targets"]
+
+
+def test_any_ecosystem_miss_includes_unreadable_manifests(temp_dir):
+    config = _repo(temp_dir, {"package.json": '{"scripts": {"build": "tsc"}}\n'})
+    (temp_dir / "Makefile").write_bytes(b"check:\n\t@echo \xff\n")
+    answer = ScriptRegistry.from_config(config).exists("check")
+    assert not answer.found and not answer.complete
+    assert not answer.manifest_not_indexed
+    assert answer.searched == ["Makefile#targets", "package.json#scripts"]
+    assert answer.note == "could not read Makefile"
+
+
+def test_unreadable_makefile_makes_a_miss_incomplete_even_with_readable_targets(temp_dir):
+    config = _repo(temp_dir, {"Makefile": "build:\n", "sub/Makefile": ""})
+    (temp_dir / "sub/Makefile").write_bytes(b"check:\n\t@echo \xff\n")
+    reg = ScriptRegistry.from_config(config)
+    assert reg.exists("build", "make").found
+    answer = reg.exists("check", "make")
+    assert not answer.found and not answer.complete
+    assert not answer.manifest_not_indexed
+    assert answer.searched == ["Makefile#targets", "sub/Makefile#targets"]
+    assert answer.note == "could not read sub/Makefile"
 
 
 def test_script_registry_any_ecosystem_lookup(temp_dir):

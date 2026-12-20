@@ -41,7 +41,7 @@ class RegistryAnswer:
     # words. An incomplete answer is a statement about the index, not about
     # the world, and the caller has to be able to say which.
     note: str = ""
-    manifest_absent: bool = False
+    manifest_not_indexed: bool = False
 
 
 def _norm_rel(p: str) -> str:
@@ -451,14 +451,17 @@ class ScriptRegistry:
         return sorted(label.split("#")[0] for labels in self._manifests.values() for label in labels)
 
     def exists(self, name: str, ecosystem: str | None = None) -> RegistryAnswer:
-        ecos = [ecosystem] if ecosystem else sorted(self._entries) or sorted(self._manifests)
+        ecos = [ecosystem] if ecosystem else sorted(set(self._entries) | set(self._manifests))
         searched = [label for eco in ecos for label in self._manifests.get(eco, [])]
         if not searched:
             names = [filename for filename, eco in _ECOSYSTEM_BY_MANIFEST.items() if eco == ecosystem]
             return RegistryAnswer(
                 name=name, found=False, namespace=self.namespace, complete=False,
-                searched=[f"**/{filename}" for filename in names], manifest_absent=bool(names),
-                note=f"the checkout has no {names[0]} (looked for {', '.join(names)})" if names else "",
+                searched=[f"**/{filename}" for filename in names], manifest_not_indexed=bool(names),
+                note=(
+                    f"no {names[0]} among the indexed files (looked for {', '.join(names)}). "
+                    "Ignored and excluded paths are not indexed"
+                ) if names else "",
             )
         locations = [loc for eco in ecos for loc in self._entries.get(eco, {}).get(name, [])]
         universe = sorted({n for eco in ecos for n in self._entries.get(eco, {})})

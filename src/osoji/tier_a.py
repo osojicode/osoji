@@ -31,12 +31,12 @@ class EvidencePacket:
     # the case rather than on the claim kind alone (code claims); None lets
     # the audit grade by kind.
     grade: tuple[str, float] | None = None
-    manifest_absent: bool = False
+    manifest_not_indexed: bool = False
 
     def to_dict(self) -> dict:
         d = asdict(self)
-        if not self.manifest_absent:
-            del d["manifest_absent"]
+        if not self.manifest_not_indexed:
+            del d["manifest_not_indexed"]
         d["claim"] = asdict(self.claim)
         d["locations"] = [asdict(l) for l in self.locations]
         return d
@@ -185,7 +185,7 @@ def verify_doc_claims(
             continue
         if claim.kind == "script_exists":
             answer = scripts.exists(claim.name, claim.ecosystem)
-            if not claim.explicit_run and not answer.found and not answer.manifest_absent:
+            if not claim.explicit_run and not answer.found and answer.complete:
                 # A bare `pnpm x` / `yarn x` runs a node_modules/.bin binary
                 # when no script `x` is declared, and the registry indexes
                 # manifests, not installed binaries -- so "not declared" is
@@ -199,15 +199,15 @@ def verify_doc_claims(
         else:
             continue
         note = answer.note
-        if answer.manifest_absent:
+        if answer.manifest_not_indexed:
             note += ", so this check cannot tell whether the command is meant for this repository."
         elif not note and not answer.complete:
-            note = "no manifest of this ecosystem in the tree; absence cannot be established"
+            note = "the script index is incomplete for this lookup"
         packets.append(EvidencePacket(
             claim=claim, verdict=_verdict(answer), namespace=answer.namespace,
             searched=list(answer.searched), locations=list(answer.locations),
             near=list(answer.near), index_revision=index_revision, note=note,
-            manifest_absent=answer.manifest_absent,
+            manifest_not_indexed=answer.manifest_not_indexed,
         ))
     return packets
 

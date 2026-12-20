@@ -52,13 +52,13 @@ def test_missing_path_is_contradicted(temp_dir):
     assert "src/server.ts" in packet.near
 
 
-def _assert_absent_manifest(packet: EvidencePacket, *, instruction: bool) -> None:
+def _assert_manifest_not_indexed(packet: EvidencePacket, *, instruction: bool) -> None:
     names = ["Makefile", "GNUmakefile", "makefile"] if packet.claim.ecosystem == "make" else ["package.json"]
     assert packet.verdict == "undecidable"
-    assert packet.manifest_absent
+    assert packet.manifest_not_indexed
     assert packet.searched == [f"**/{name}" for name in names]
     assert packet.claim.instruction is instruction
-    assert f"the checkout has no {names[0]}" in packet.note
+    assert f"no {names[0]} among the indexed files" in packet.note
     assert "cannot tell whether the command is meant for this repository" in packet.note
 
 
@@ -68,7 +68,7 @@ def test_instruction_without_manifest_lists_checked_files(temp_dir, template, co
     make = command == "make check"
     files = {"package.json": '{"name":"demo"}'} if make else {"Makefile": "check:\n"}
     (packet,) = _verify_doc(temp_dir, "README.md", template.format(command), files, kind="script_exists")
-    _assert_absent_manifest(packet, instruction=True)
+    _assert_manifest_not_indexed(packet, instruction=True)
 
 
 @pytest.mark.parametrize("line", [
@@ -90,11 +90,11 @@ def test_instruction_without_manifest_lists_checked_files(temp_dir, template, co
     "Run `cd ../tool && npm run build`.",
     "Run `npm run build;echo done`.",
 ])
-def test_absence_cannot_refute_non_instructions(temp_dir, line):
-    packets = _verify_doc(temp_dir, "README.md", line, {"client/index.ts": ""}, kind="script_exists")
+def test_script_mentions_outside_standalone_invocations_are_not_instructions(temp_dir, line):
+    packets = _verify_doc(temp_dir, "README.md", line, {}, kind="script_exists")
     assert packets
     for packet in packets:
-        _assert_absent_manifest(packet, instruction=False)
+        _assert_manifest_not_indexed(packet, instruction=False)
 
 
 @pytest.mark.parametrize("command", [
@@ -103,27 +103,29 @@ def test_absence_cannot_refute_non_instructions(temp_dir, line):
     "npm run check --prefix client", "pnpm run check -C client", "pnpm run check --dir=client",
     "yarn run check --cwd client", "npm run check --workspace=client", "npm run check -w client",
     "npm run check --workspaces", "pnpm run check --filter client", "pnpm run check -Fclient",
+    "pnpm run check -r", "pnpm run check --recursive",
 ])
 def test_runner_selectors_are_not_instructions(temp_dir, command):
     (packet,) = _verify_doc(temp_dir, "README.md", f"`{command}`", {}, kind="script_exists")
     assert packet.claim.name == "check"
-    _assert_absent_manifest(packet, instruction=False)
+    _assert_manifest_not_indexed(packet, instruction=False)
 
 
 @pytest.mark.parametrize("command", [
-    'make CFLAGS="-O2 -fPIC" build', "npm run cli -- --help", "npm run cli -- --version",
+    "make CFLAGS=-O2 build", "npm run cli -- --help", "npm run cli -- --version",
+    "pnpm run check -- --recursive",
     "npm run cli -- --prefix client", "make -j4 check", "npm run check --filtering",
 ])
 def test_runner_arguments_do_not_redirect_the_command(temp_dir, command):
     (packet,) = _verify_doc(temp_dir, "README.md", f"`{command}`", {}, kind="script_exists")
-    _assert_absent_manifest(packet, instruction=True)
+    _assert_manifest_not_indexed(packet, instruction=True)
 
 
 def test_plain_instruction_defaults_to_false(temp_dir):
     config = Config(root_path=temp_dir, respect_gitignore=False)
     claim = _claim("script_exists", "build", "npm")
     (packet,) = verify_doc_claims([claim], PathRegistry.from_config(config), ScriptRegistry.from_config(config))
-    _assert_absent_manifest(packet, instruction=False)
+    _assert_manifest_not_indexed(packet, instruction=False)
 
 
 def test_headings_and_prose_do_not_change_instructions(temp_dir):
@@ -149,7 +151,7 @@ Run `make check`.
                           kind="script_exists")
     assert [p.claim.name for p in packets] == ["check", "check", "lint", "docs", "deploy", "check", "check"]
     for packet in packets:
-        _assert_absent_manifest(packet, instruction=True)
+        _assert_manifest_not_indexed(packet, instruction=True)
 
 
 def test_indexed_manifest_decides_even_non_instructions(temp_dir):
@@ -168,18 +170,28 @@ def test_indexed_manifest_decides_even_non_instructions(temp_dir):
 
 
 @pytest.mark.parametrize("runner", ["pnpm", "yarn"])
-def test_bare_word_without_package_json_reports_absence(temp_dir, runner):
+def test_bare_word_without_package_json_reports_manifest_not_indexed(temp_dir, runner):
     (packet,) = _verify_doc(temp_dir, "README.md", f"`{runner} check`", {}, kind="script_exists")
-    _assert_absent_manifest(packet, instruction=True)
+    _assert_manifest_not_indexed(packet, instruction=True)
     assert packet.near == []
 
 
-def test_unreadable_makefile_does_not_mark_manifest_absent(temp_dir):
+@pytest.mark.parametrize("runner", ["pnpm", "yarn"])
+def test_bare_word_preserves_package_json_read_error(temp_dir, runner):
+    (temp_dir / "package.json").write_bytes(b"{\xff}")
+    (packet,) = _verify_doc(temp_dir, "README.md", f"Run `{runner} check`.\n", {}, kind="script_exists")
+    assert packet.verdict == "undecidable"
+    assert not packet.manifest_not_indexed
+    assert packet.searched == ["package.json#scripts"]
+    assert packet.note == "could not read package.json"
+
+
+def test_unreadable_makefile_reports_read_error(temp_dir):
     (temp_dir / "Makefile").write_bytes(b"check:\n\t@echo \xff\n")
     (packet,) = _verify_doc(temp_dir, "README.md", "Run `make check`.", {}, kind="script_exists")
     assert packet.verdict == "undecidable"
-    assert not packet.manifest_absent
-    assert "manifest_absent" not in packet.to_dict()
+    assert not packet.manifest_not_indexed
+    assert "manifest_not_indexed" not in packet.to_dict()
     assert packet.note == "could not read Makefile"
 
 

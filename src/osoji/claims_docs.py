@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 # `npm run x`, `pnpm run x`, `yarn run x`, `pnpm x`, `yarn x`, `npm test|start`
 _SCRIPT_RE = re.compile(
@@ -39,8 +39,18 @@ _MAKE_SELECTORS = {"--file", "--makefile", "--directory"}
 _MAKE_SHORT_SELECTOR = re.compile(r"^-[bBmdehikLnpqrRsStvw]*[fC]")
 _PM_SELECTORS = {
     "--prefix", "--dir", "--cwd", "--workspace", "--workspaces", "--workspace-root",
-    "--include-workspace-root", "--filter", "--filter-prod",
+    "--include-workspace-root", "--filter", "--filter-prod", "-r", "--recursive",
 }
+
+
+def _pm_script_name(match: re.Match[str]) -> str | None:
+    """The script named by a package-manager command, if it names one."""
+    name = match.group("run") or match.group("bare")
+    if name.startswith("-") or name in _PM_BUILTINS:
+        return None
+    if match.group("bare") and match.group("pm") == "npm" and name not in _NPM_SCRIPT_ALIASES:
+        return None
+    return name
 
 
 def _plain_runner_start(source: str) -> int | None:
@@ -49,7 +59,7 @@ def _plain_runner_start(source: str) -> int | None:
     command = source[start:]
     make = _MAKE_RE.match(command)
     pm = _SCRIPT_RE.match(command)
-    if not (make or pm):
+    if not make and not (pm and _pm_script_name(pm)):
         return None
     # Accept simple shell words only. Do not interpret pipelines, substitutions,
     # redirections, continuations or compound commands as a single invocation.
@@ -63,8 +73,10 @@ def _plain_runner_start(source: str) -> int | None:
     # Those matches cannot establish what the shell actually passes.
     if pm and pm.end() < len(command) and not command[pm.end()].isspace():
         return None
-    if make and _make_target(args) != _make_target(make.group("args").split()):
-        return None
+    if make:
+        target = _make_target(make.group("args").split())
+        if target is None or target != _make_target(args):
+            return None
     for arg in args:
         if arg == "--":
             break
@@ -79,6 +91,7 @@ def _plain_runner_start(source: str) -> int | None:
 def _fence_instructions(lines: list[str], first: int) -> dict[int, int]:
     """Line to command offset, discarded as a unit on any unrecognized line."""
     offsets = {}
+    prompted = None
     for i in range(first, len(lines)):
         if _FENCE_RE.match(lines[i]):
             break
@@ -88,6 +101,11 @@ def _fence_instructions(lines: list[str], first: int) -> dict[int, int]:
         start = _plain_runner_start(source)
         if start is None:
             return {}
+        # In a prompted transcript, unprompted output can resemble a command.
+        has_prompt = bool(source[:start].strip())
+        if prompted is not None and prompted != has_prompt:
+            return {}
+        prompted = has_prompt
         offsets[i + 1] = start
     return offsets
 
@@ -252,7 +270,7 @@ def extract_doc_claims(doc_path: str, content: str) -> list[DocClaim]:
     # The ecosystem is part of the claim's identity: `make test` and `npm test`
     # on one line are two claims against two different namespaces, and a key
     # that omits it silently drops whichever came second.
-    seen: set[tuple[str, str, int, str | None]] = set()
+    seen: dict[tuple[str, str, int, str | None], int] = {}
     in_fence = False
     fence_lang = ""
     fence_instructions: dict[int, int] = {}
@@ -264,8 +282,14 @@ def extract_doc_claims(doc_path: str, content: str) -> list[DocClaim]:
             instruction: bool = False) -> None:
         key = (kind, name, line, eco)
         if key in seen:
+            idx = seen[key]
+            previous = claims[idx]
+            claims[idx] = replace(
+                previous, instruction=previous.instruction or instruction,
+                explicit_run=previous.explicit_run or explicit_run,
+            )
             return
-        seen.add(key)
+        seen[key] = len(claims)
         claims.append(
             DocClaim(kind, name, doc_path, line, text, eco, in_fence, modality,
                      explicit_run, doc_dir, from_link, instruction)
@@ -290,13 +314,8 @@ def extract_doc_claims(doc_path: str, content: str) -> list[DocClaim]:
             source = _SHELL_COMMENT_RE.sub("", source)
             start = fence_instructions.get(i) if in_fence else _plain_runner_start(source)
             for m in _SCRIPT_RE.finditer(source):
-                name = m.group("run") or m.group("bare")
-                # Options after either the runner or `run` are not names.
-                if name.startswith("-"):
-                    continue
-                if m.group("bare") and (name in _PM_BUILTINS or (m.group("pm") == "npm" and name not in _NPM_SCRIPT_ALIASES)):
-                    continue
-                if name in _PM_BUILTINS:
+                name = _pm_script_name(m)
+                if name is None:
                     continue
                 # `test`/`start` are `run` aliases in every package manager,
                 # so they name a script wherever they appear. Any other bare
