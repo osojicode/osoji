@@ -2,18 +2,21 @@
 
 Rows are the docs-fix ground truth at a parent commit (``bench.mine`` +
 ``bench.label``); findings are what osoji reported at that parent, keyed by
-parent sha. A row counts when its label is a checkout-domain correction or
-deletion. A row is *hit* when a finding on the same document overlaps its
-old-side line range within ``window`` lines, or quotes a phrase that occurs
-in the removed text. Findings that hit no row are precision candidates for
-a reader panel; they are counted here, never judged.
+parent sha. Headline recall counts checkout-domain corrections and deletions.
+Document recall covers only documents analyzed at the row's own parent.
+Workspace rows are counted for availability only, since the checker cannot
+inspect sibling packages. A row is *hit* when a finding on the same document
+overlaps its old-side line range within ``window`` lines, or quotes a phrase
+that occurs in the removed text. Findings that hit no row are precision
+candidates for a reader panel; they are counted here, never judged.
 
 Usage:
     python scripts/bench/score.py --rows bench/<repo>/rows.labeled.jsonl \
         --findings-dir bench/<repo>/runs/<run>/ [--reader r1] [--window 5] [--run-parents-only]
 
 ``--findings-dir`` holds one ``<parent-sha>.json`` per run parent, each an
-osoji audit result (``{"issues": [...]}``) or a bare list of issues.
+osoji audit result (``{"issues": [...], "meta": {"docs": [...]}}``) or a bare
+list of issues. Without ``meta.docs``, only paths with findings show coverage.
 """
 
 from __future__ import annotations
@@ -47,13 +50,22 @@ def label_of(row: dict, reader: str | None) -> dict | None:
     return next(iter(labels.values()))
 
 
-def counting_rows(rows: list[dict], reader: str | None) -> list[dict]:
+def domain_rows(rows: list[dict], reader: str | None, domain: str) -> list[dict]:
     kept = []
     for row in rows:
         label = label_of(row, reader)
-        if label and label.get("partition") in COUNTING_PARTITIONS and label.get("domain") == COUNTING_DOMAIN:
+        if label and label.get("partition") in COUNTING_PARTITIONS and label.get("domain") == domain:
             kept.append(row)
     return kept
+
+
+def counting_rows(rows: list[dict], reader: str | None) -> list[dict]:
+    return domain_rows(rows, reader, COUNTING_DOMAIN)
+
+
+def needs_tree_check(label: dict) -> bool:
+    """Only a JSON boolean true flags a label, including imported labels."""
+    return label.get("needs_tree_check") is True
 
 
 def _phrases(text: str) -> list[str]:
@@ -91,11 +103,13 @@ def score(
     rows: list[dict], findings_by_parent: dict[str, list[dict]], *,
     reader: str | None = None, window: int = 5, run_parents_only: bool = False,
     parent_override: dict[str, str] | None = None,
+    docs_by_parent: dict[str, list[str]] | None = None,
 ) -> dict:
-    """Recall over counting rows, overall and by kind / claim shape.
+    """Headline recall by kind and shape, document recall and workspace availability.
 
-    ``parent_override`` maps row_id → the sha the row was actually evaluated
-    at (fixed-snapshot runs, ``bench.run.snapshot_plan``).
+    ``parent_override`` maps checkout row IDs to snapshot SHAs. Document
+    contradictions depend on the surrounding text at the original parent.
+    A finding may match both domains and counts once in the combined total.
     """
 
     override = parent_override or {}
@@ -105,14 +119,24 @@ def score(
     parents_total = {r["parent"] for r in counted}
     if run_parents_only:
         counted = [r for r in counted if r["parent"] in findings_by_parent]
+
+    covered = set()
+    for parent, findings in findings_by_parent.items():
+        docs = (docs_by_parent or {}).get(parent)
+        if docs is None:
+            docs = [f["path"] for f in findings if f.get("path")]
+        covered.update((parent, norm_path(path)) for path in docs)
+    documents = domain_rows(rows, reader, "document")
+    evaluated = [r for r in documents if (r["parent"], norm_path(r["path"])) in covered]
+    document_hits = 0
     by_kind: dict[str, dict[str, int]] = defaultdict(lambda: {"rows": 0, "hits": 0})
     by_shape: dict[str, dict[str, int]] = defaultdict(lambda: {"rows": 0, "hits": 0})
     detail = []
-    matched_ids: set[tuple[str, int]] = set()
+    matched_by_domain: dict[str, set[tuple[str, int]]] = {COUNTING_DOMAIN: set(), "document": set()}
     candidate_ids: set[tuple[str, int]] = set()
     hits = 0
     rows_with_candidates = 0
-    for row in counted:
+    for row in counted + evaluated:
         label = label_of(row, reader) or {}
         findings = findings_by_parent.get(row["parent"], [])
         matches = match_findings(row, findings, window=window)
@@ -121,9 +145,19 @@ def score(
         # no line numbers, so these need reader adjudication (the honesty
         # test's "candidate_hit_file_level" bucket).
         row_path = norm_path(row["path"])
-        candidates = [f for f in findings
-                      if norm_path(f.get("path", "")) == row_path and not any(f is m for m in matches)]
+        matched = {id(m) for m in matches}
+        candidates = []
+        for index, finding in enumerate(findings):
+            key = (row["parent"], index)
+            if id(finding) in matched:
+                matched_by_domain[label["domain"]].add(key)
+            elif norm_path(finding.get("path", "")) == row_path:
+                candidate_ids.add(key)
+                candidates.append(finding)
         hit = bool(matches)
+        if label["domain"] == "document":
+            document_hits += hit
+            continue
         hits += hit
         rows_with_candidates += bool(candidates)
         by_kind[label.get("kind", "other")]["rows"] += 1
@@ -131,41 +165,49 @@ def score(
         if hit:
             by_kind[label.get("kind", "other")]["hits"] += 1
             by_shape[label.get("claim_shape", "other")]["hits"] += 1
-            for m in matches:
-                matched_ids.add((row["parent"], id(m)))
-        for c in candidates:
-            candidate_ids.add((row["parent"], id(c)))
         detail.append({
             "row_id": row["row_id"], "parent": row["parent"], "path": row["path"],
             "old_start": row["old_start"], "kind": label.get("kind"), "claim_shape": label.get("claim_shape"),
+            "needs_tree_check": needs_tree_check(label),
             "hit": hit, "matched": [m.get("message", "")[:160] for m in matches],
             "candidates": [c.get("message", "")[:160] for c in candidates],
         })
+    matched_ids = set().union(*matched_by_domain.values())
     candidate_ids -= matched_ids
     findings_total = sum(len(v) for v in findings_by_parent.values())
-    unmatched = sum(
-        1 for parent, fs in findings_by_parent.items() for f in fs
-        if (parent, id(f)) not in matched_ids and (parent, id(f)) not in candidate_ids
-    )
     return {
         "rows": len(counted), "hits": hits,
         "recall": (hits / len(counted)) if counted else None,
         "rows_with_candidates": rows_with_candidates,
         "by_kind": dict(by_kind), "by_shape": dict(by_shape),
+        "document": {
+            "rows_available": len(documents), "rows_evaluated": len(evaluated),
+            "hits": document_hits, "recall": document_hits / len(evaluated) if evaluated else None,
+        },
+        "workspace": {"rows_available": len(domain_rows(rows, reader, "workspace"))},
         "parents_total": len(parents_total), "parents_run": len(parents_total & set(findings_by_parent)),
         "findings_total": findings_total, "findings_candidate": len(candidate_ids),
-        "findings_unmatched": unmatched,
+        "findings_matched": len(matched_ids),
+        "findings_matched_by_domain": {domain: len(ids) for domain, ids in matched_by_domain.items()},
+        "findings_unmatched": findings_total - len(matched_ids) - len(candidate_ids),
         "rows_detail": detail,
     }
 
 
-def _load_findings_dir(path: Path) -> dict[str, list[dict]]:
+def _load_findings_dir(path: Path) -> tuple[dict[str, list[dict]], dict[str, list[str]]]:
     out: dict[str, list[dict]] = {}
+    docs_by_parent: dict[str, list[str]] = {}
     for file in sorted(path.glob("*.json")):
         data = json.loads(file.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            if "issues" not in data:
+                continue  # snapshot-rows.json and other non-result files
+            docs = (data.get("meta") or {}).get("docs")
+            if isinstance(docs, list):
+                docs_by_parent[file.stem] = docs
         issues = data.get("issues") if isinstance(data, dict) else data
         out[file.stem] = [i for i in (issues or []) if i.get("exclude_key") in (None, "doc-analysis", "doc-claims", "code-claims")]
-    return out
+    return out, docs_by_parent
 
 
 def main() -> None:
@@ -181,10 +223,10 @@ def main() -> None:
     args = ap.parse_args()
 
     rows = [json.loads(l) for l in args.rows.read_text(encoding="utf-8").splitlines() if l.strip()]
-    findings = _load_findings_dir(args.findings_dir)
+    findings, docs_by_parent = _load_findings_dir(args.findings_dir)
     override = json.loads(args.snapshot_rows.read_text(encoding="utf-8")) if args.snapshot_rows else None
     result = score(rows, findings, reader=args.reader, window=args.window,
-                   run_parents_only=args.run_parents_only, parent_override=override)
+                   run_parents_only=args.run_parents_only, parent_override=override, docs_by_parent=docs_by_parent)
     if args.out:
         args.out.write_text(json.dumps(result, indent=1), encoding="utf-8")
     summary = {k: v for k, v in result.items() if k != "rows_detail"}
