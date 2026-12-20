@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from .config import Config, SHADOW_DIR
+from .diagnostics import diagnostic
 from .hooks import find_git_root
 
 # Module-level cache: (root_path, respect_gitignore) → (file list, used_git flag)
@@ -53,7 +54,7 @@ def _git_ls_files(root: Path, *, quiet: bool = False) -> list[Path] | None:
         return None
 
     if not quiet:
-        print("  Running git ls-files...", flush=True)
+        diagnostic("  Running git ls-files...")
     try:
         result = subprocess.run(
             ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
@@ -73,7 +74,7 @@ def _git_ls_files(root: Path, *, quiet: bool = False) -> list[Path] | None:
             # Use simple path join — root is already resolved
             paths.append(root / line)
     if not quiet:
-        print(f"  Git returned {len(paths)} files", flush=True)
+        diagnostic(f"  Git returned {len(paths)} files")
     return paths
 
 
@@ -276,10 +277,10 @@ def discover_files(config: Config) -> list[Path]:
 
         # Progress every 100 paths or at the end
         if not config.quiet and ((i + 1) % 100 == 0 or i + 1 == total):
-            print(f"\r  Scanned {i + 1}/{total} paths ({len(files)} source files)\033[K", end="", flush=True)
+            diagnostic(f"\r  Scanned {i + 1}/{total} paths ({len(files)} source files)\033[K", end="")
 
     if not config.quiet and total > 0:
-        print()  # newline after progress
+        diagnostic()  # newline after progress
 
     # Warn about git-tracked files matching default ignore patterns
     if not config.quiet and ignored_by_pattern:
@@ -287,9 +288,9 @@ def discover_files(config: Config) -> list[Path]:
         pattern_summary = ", ".join(
             f"{pat} ({count})" for pat, count in ignored_by_pattern.most_common(5)
         )
-        print(f"  Warning: {total_ignored} git-tracked file(s) matched default ignore patterns: {pattern_summary}", flush=True)
-        print(f"  These may be accidentally committed build artifacts.", flush=True)
-        print(f"  To document them anyway, add negation patterns to .osojiignore (e.g. !registry)", flush=True)
+        diagnostic(f"  Warning: {total_ignored} git-tracked file(s) matched default ignore patterns: {pattern_summary}")
+        diagnostic(f"  These may be accidentally committed build artifacts.")
+        diagnostic(f"  To document them anyway, add negation patterns to .osojiignore (e.g. !registry)")
 
     # Sort by depth (deepest first), then alphabetically
     files.sort(key=lambda p: (-len(p.parts), str(p)))

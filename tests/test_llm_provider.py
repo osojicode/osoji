@@ -146,8 +146,10 @@ def test_logging_provider_reports_length_stops_in_summary(capsys):
         )
     )
 
-    stdout = capsys.readouterr().out
-    assert "[warn] stop_reason=length" in stdout
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "[tokens]" in captured.err
+    assert "[warn] stop_reason=length" in captured.err
 
     summary = provider.get_token_summary()
     assert "Warnings: 1 response(s) ended with stop_reason=length" in summary

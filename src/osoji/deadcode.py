@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Callable
 
 from .config import Config, SHADOW_DIR
+from .diagnostics import diagnostic
 from .evidence_builders import BuildContext, _scanner_meta
 from .facts import FactsDB
 from .findings import Finding
@@ -612,18 +613,16 @@ async def detect_dead_code_async(
             demoted.append(claim)
 
     if mechanical or demoted:
-        print(
+        diagnostic(
             f"  AST-proven dead: {len(mechanical)} symbol(s) confirmed mechanically, "
             f"{len(demoted)} demoted to Triage "
             f"({len(ast_resolved_files)} file(s) skipped from grep)",
-            flush=True,
         )
 
-    print(
+    diagnostic(
         f"  Found {len(zero_refs)} zero-reference symbol(s), "
         f"{len(low_refs)} low-reference candidate(s) "
         f"({len(all_candidates)} total for Triage)",
-        flush=True,
     )
 
     grep_findings = [finding_from_dead_code_candidate(c) for c in all_candidates]

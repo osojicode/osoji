@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Callable
 
 from .config import ANTHROPIC_MODEL_SMALL, Config
+from .diagnostics import diagnostic
 from .evidence_builders import BuildContext, _scanner_meta
 from .facts import FactsDB
 from .findings import Finding
@@ -527,10 +528,10 @@ async def detect_dead_cicd_async(
     if cicd_files is None:
         cicd_files = discover_cicd_files(config)
     if not cicd_files:
-        print("  [skip] No CI/CD configuration files found.", flush=True)
+        diagnostic("  [skip] No CI/CD configuration files found.")
         return [], 0
 
-    print(f"  Found {len(cicd_files)} CI/CD file(s)", flush=True)
+    diagnostic(f"  Found {len(cicd_files)} CI/CD file(s)")
 
     # Parse all CI/CD files
     all_elements: list[CICDElement] = []
@@ -557,15 +558,15 @@ async def detect_dead_cicd_async(
                 )
                 all_elements.extend(parsed_elements)
                 if parsed_elements:
-                    print(f"  LLM parsed {len(parsed_elements)} element(s) from {rel_path}", flush=True)
+                    diagnostic(f"  LLM parsed {len(parsed_elements)} element(s) from {rel_path}")
             except Exception as e:
-                print(f"  [warn] LLM CI/CD parsing failed for {rel_path}: {e}", flush=True)
+                diagnostic(f"  [warn] LLM CI/CD parsing failed for {rel_path}: {e}")
 
     if not all_elements:
-        print("  No CI/CD elements found to analyze.", flush=True)
+        diagnostic("  No CI/CD elements found to analyze.")
         return [], 0
 
-    print(f"  Found {len(all_elements)} CI/CD element(s)", flush=True)
+    diagnostic(f"  Found {len(all_elements)} CI/CD element(s)")
 
     # Check path references
     _check_path_references(config, all_elements)
@@ -573,10 +574,9 @@ async def detect_dead_cicd_async(
     # Build candidates (elements with missing paths)
     candidates = _build_candidates(all_elements, file_contents)
 
-    print(
+    diagnostic(
         f"  {len(candidates)} element(s) with missing path references for LLM verification "
         f"(from {len(all_elements)} total elements)",
-        flush=True,
     )
 
     total_candidates = len(candidates)
@@ -613,7 +613,7 @@ class DeadCICDAnalyzer(JunkAnalyzer):
         """Sync wrapper — skip symbols-dir check (CI/CD doesn't need symbols)."""
         cicd_files = discover_cicd_files(config)
         if not cicd_files:
-            print("  [skip] No CI/CD configuration files found.", flush=True)
+            diagnostic("  [skip] No CI/CD configuration files found.")
             return JunkAnalysisResult(findings=[], total_candidates=0, analyzer_name=self.name)
 
         async def _run() -> JunkAnalysisResult:

@@ -265,13 +265,13 @@ def diff(ctx: click.Context, base_ref: str, update: bool, output_format: str, pr
     except RuntimeError as e:
         raise click.ClickException(str(e)) from e
 
-    if not report.changed_source and not report.changed_docs:
+    if output_format == "text" and not report.changed_source and not report.changed_docs:
         click.echo("No changes found.")
         return
 
     if update and report.stale_shadows:
         _emit_config_banner(config)
-        click.echo("Osoji: Regenerating stale shadow documentation...")
+        click.echo("Osoji: Regenerating stale shadow documentation...", err=True)
         try:
             success = generate_shadow_docs(config, verbose=state.verbose)
             if not success:
@@ -316,7 +316,7 @@ def stats(ctx: click.Context, path: Path, provider: str | None, model: str | Non
     _emit_config_banner(config)
 
     if not state.quiet:
-        click.echo("Gathering token statistics...")
+        click.echo("Gathering token statistics...", err=True)
     project_stats = gather_stats(config)
     
     report = format_stats_report(project_stats, verbose=state.verbose)
@@ -498,6 +498,9 @@ def verify(
     Run 'osoji verify --snapshot' after a baseline audit to record the
     baseline, apply fixes, re-run 'osoji audit', then 'osoji verify'.
     """
+    if snapshot and output_format == "json":
+        raise click.UsageError("Cannot use --snapshot and --format json together.")
+
     state = _cli_state(ctx)
     config = Config(root_path=path.resolve(), verbose=state.verbose, quiet=state.quiet)
     current_path = config.analysis_root / "audit-result.json"

@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .config import Config, SHADOW_DIR
+from .diagnostics import diagnostic
 from .llm.base import LLMProvider
 from .llm.runtime import create_runtime
 
@@ -107,7 +108,7 @@ class JunkAnalyzer(ABC):
         """
         symbols_dir = config.root_path / SHADOW_DIR / "symbols"
         if not symbols_dir.exists():
-            print(f"  [skip] No symbols data found. Run 'osoji shadow .' first.", flush=True)
+            diagnostic(f"  [skip] No symbols data found. Run 'osoji shadow .' first.")
             return JunkAnalysisResult(findings=[], total_candidates=0, analyzer_name=self.name)
 
         async def _run() -> JunkAnalysisResult:

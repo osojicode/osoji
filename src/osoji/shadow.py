@@ -12,6 +12,7 @@ from typing import Callable
 
 from .async_utils import MAX_PENDING_TASKS, gather_with_buffer
 from .config import Config, SHADOW_DIR
+from .diagnostics import diagnostic
 from .hasher import add_line_numbers, compute_children_hash, compute_file_hash, compute_impl_hash, extract_children_hash, extract_impl_hash, extract_source_hash, read_file_safe
 from .llm import (
     LLMProvider,
@@ -980,9 +981,9 @@ def _make_shadow_progress(token_getter=None, retry_getter=None):
         cols = shutil.get_terminal_size((80, 24)).columns
         line = f"\r{bar} {pct:.0f}%{tok_str}{retry_str} [{completed}/{total}] {symbol} {path.name}"
         line = line.ljust(cols)[:cols]
-        print(line, end="", flush=True)
+        diagnostic(line, end="")
         if completed == total:
-            print()
+            diagnostic()
     return progress
 
 
@@ -991,7 +992,7 @@ def _emit(config: Config, message: str = "", *, end: str = "\n") -> None:
 
     if config.quiet:
         return
-    print(message, end=end, flush=True)
+    diagnostic(message, end=end)
 
 
 def _run_plugin_extraction(config: Config, files: list[Path]) -> dict[str, dict]:
@@ -1071,7 +1072,7 @@ async def generate_shadows_parallel(
                 on_progress(completed, total, file_path, status)
             if result.error and not config.quiet:
                 relative = file_path.relative_to(config.root_path)
-                print(f"\n  [error] {relative}: {result.error}", flush=True)
+                diagnostic(f"\n  [error] {relative}: {result.error}")
 
         return result
 
@@ -1368,7 +1369,7 @@ async def generate_shadow_docs_async(
                 in_tok, out_tok = token_getter()
                 tok_str = _format_tokens_short(in_tok, out_tok)
                 tok_suffix = f" {tok_str}" if tok_str else ""
-                print(f"  {symbols.get(status, '[...]')}{tok_suffix} {relative}", flush=True)
+                diagnostic(f"  {symbols.get(status, '[...]')}{tok_suffix} {relative}")
 
             progress_callback = verbose_progress
 
@@ -1402,7 +1403,7 @@ async def generate_shadow_docs_async(
                 in_tok, out_tok = token_getter()
                 tok_str = _format_tokens_short(in_tok, out_tok)
                 tok_suffix = f" {tok_str}" if tok_str else ""
-                print(f"  {symbols.get(status, '[...]')}{tok_suffix} {relative}/", flush=True)
+                diagnostic(f"  {symbols.get(status, '[...]')}{tok_suffix} {relative}/")
 
             dir_progress_callback = verbose_dir_progress
 
@@ -1572,7 +1573,7 @@ def extract_doc_references(config: Config, verbose: bool = False) -> int:
         processed += 1
 
         if verbose and not config.quiet:
-            print(f"  [doc-refs] {rel_str}: {len(imports)} source reference(s)", flush=True)
+            diagnostic(f"  [doc-refs] {rel_str}: {len(imports)} source reference(s)")
 
     return processed
 
@@ -1603,7 +1604,7 @@ def cleanup_orphan_shadows(config: Config, files: list[Path], dirs: list[Path], 
     for orphan in orphans:
         if verbose and not config.quiet:
             relative = orphan.relative_to(config.root_path)
-            print(f"  [removing orphan] {relative}", flush=True)
+            diagnostic(f"  [removing orphan] {relative}")
         orphan.unlink()
 
     # Also clean up orphan findings
@@ -1616,7 +1617,7 @@ def cleanup_orphan_shadows(config: Config, files: list[Path], dirs: list[Path], 
             if findings_file not in expected_findings:
                 if verbose and not config.quiet:
                     relative = findings_file.relative_to(config.root_path)
-                    print(f"  [removing orphan] {relative}", flush=True)
+                    diagnostic(f"  [removing orphan] {relative}")
                 findings_file.unlink()
                 orphans.append(findings_file)
 
@@ -1630,7 +1631,7 @@ def cleanup_orphan_shadows(config: Config, files: list[Path], dirs: list[Path], 
             if symbols_file not in expected_symbols:
                 if verbose and not config.quiet:
                     relative = symbols_file.relative_to(config.root_path)
-                    print(f"  [removing orphan] {relative}", flush=True)
+                    diagnostic(f"  [removing orphan] {relative}")
                 symbols_file.unlink()
                 orphans.append(symbols_file)
 
@@ -1651,7 +1652,7 @@ def cleanup_orphan_shadows(config: Config, files: list[Path], dirs: list[Path], 
             if facts_file not in expected_facts:
                 if verbose and not config.quiet:
                     relative = facts_file.relative_to(config.root_path)
-                    print(f"  [removing orphan] {relative}", flush=True)
+                    diagnostic(f"  [removing orphan] {relative}")
                 facts_file.unlink()
                 orphans.append(facts_file)
 
@@ -1676,8 +1677,11 @@ def dry_run_shadow(config: Config, verbose: bool = False) -> None:
     files = discover_files(config)
     dirs = discover_directories(config, files)
 
+    if config.quiet:
+        return
+
     if not files:
-        _emit(config, "No source files found to process.")
+        print("No source files found to process.")
         return
 
     # Compute staleness reasons for all files
@@ -1692,14 +1696,14 @@ def dry_run_shadow(config: Config, verbose: bool = False) -> None:
     impl_hash = compute_impl_hash()
     impl_stale_count = sum(1 for r in reasons.values() if r == "stale-impl")
 
-    _emit(config, f"Dry run for: {config.root_path}\n")
-    _emit(config, f"Impl hash: {impl_hash}")
-    _emit(config, f"Total source files: {len(files)}")
-    _emit(config, f"  Would generate: {len(stale_files)}")
+    print(f"Dry run for: {config.root_path}\n")
+    print(f"Impl hash: {impl_hash}")
+    print(f"Total source files: {len(files)}")
+    print(f"  Would generate: {len(stale_files)}")
     if impl_stale_count:
-        _emit(config, f"    (impl-only stale: {impl_stale_count})")
-    _emit(config, f"  Already cached:  {cached_files}")
-    _emit(config, f"Directories: {len(dirs)}")
+        print(f"    (impl-only stale: {impl_stale_count})")
+    print(f"  Already cached:  {cached_files}")
+    print(f"Directories: {len(dirs)}")
 
     # Estimate tokens and cost for stale files
     total_bytes = 0
@@ -1722,12 +1726,12 @@ def dry_run_shadow(config: Config, verbose: bool = False) -> None:
     # Rough cost estimate (based on Sonnet-class pricing: $3/MTok input, $15/MTok output)
     est_cost = (total_input / 1_000_000 * 3.0) + (total_output / 1_000_000 * 15.0)
 
-    _emit(config, f"\nEstimated tokens (for {len(stale_files)} file(s) to generate):")
-    _emit(config, f"  Input:  ~{total_input:,}")
-    _emit(config, f"  Output: ~{total_output:,}")
-    _emit(config, f"Estimated cost: ~${est_cost:.2f}")
+    print(f"\nEstimated tokens (for {len(stale_files)} file(s) to generate):")
+    print(f"  Input:  ~{total_input:,}")
+    print(f"  Output: ~{total_output:,}")
+    print(f"Estimated cost: ~${est_cost:.2f}")
 
-    if verbose and not config.quiet:
+    if verbose:
         print(f"\nFiles to process ({len(stale_files)}):", flush=True)
         for f in sorted(stale_files, key=lambda p: str(p.relative_to(config.root_path))):
             relative = f.relative_to(config.root_path)

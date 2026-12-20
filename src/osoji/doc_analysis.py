@@ -15,6 +15,7 @@ from typing import Callable
 
 from .async_utils import gather_with_buffer
 from .config import Config, DIRECTORY_SHADOW_FILENAME, SHADOW_DIR
+from .diagnostics import diagnostic
 from .doc_cache import DocCacheSession, doc_cache_key
 from .evidence_builders import BuildContext
 from .facts import FactsDB
@@ -521,7 +522,7 @@ async def analyze_docs_async(
     shadow_root = config.shadow_root
     if not shadow_root.exists():
         if not config.quiet:
-            print("  [skip] No shadow docs found. Run 'osoji shadow .' first.", flush=True)
+            diagnostic("  [skip] No shadow docs found. Run 'osoji shadow .' first.")
         return []
 
     rules_text = config.load_rules_text()
@@ -650,7 +651,7 @@ async def analyze_docs_async(
                 if on_progress:
                     on_progress(completed, total, doc_path, "error")
             if not config.quiet:
-                print(f"  [error] {doc_path}: {e}", flush=True)
+                diagnostic(f"  [error] {doc_path}: {e}")
             return None
 
     await gather_with_buffer([lambda path=path: process_one(path) for path in candidates])
@@ -661,7 +662,7 @@ async def analyze_docs_async(
         await _triage_doc_findings(provider, config, results)
     except Exception as e:
         if not config.quiet:
-            print(f"  [warn] doc triage failed, keeping findings unverified: {e}", flush=True)
+            diagnostic(f"  [warn] doc triage failed, keeping findings unverified: {e}")
         # Record the degradation via the same mechanism audit.py's best-effort
         # Triage seams use (getattr-safe: config.audit_degradations is only
         # attached by run_audit_async).

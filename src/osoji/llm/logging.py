@@ -3,6 +3,7 @@
 from collections import Counter
 from dataclasses import dataclass, field
 
+from ..diagnostics import diagnostic
 from .base import LLMProvider
 from .types import Message, CompletionOptions, CompletionResult
 
@@ -30,7 +31,7 @@ class LoggingProvider(LLMProvider):
 
         Args:
             provider: The underlying provider to wrap
-            verbose: If True, print request details to stdout
+            verbose: If True, print request details to stderr
         """
         self._provider = provider
         self._stats = TokenStats()
@@ -87,11 +88,11 @@ class LoggingProvider(LLMProvider):
                 )
                 if reserved.retry_count:
                     extra += f" retries={reserved.retry_count}"
-            print(
+            diagnostic(
                 f"    [tokens] in={result.input_tokens:,} out={result.output_tokens:,}{extra}"
             )
             if result.stop_reason == "length":
-                print(
+                diagnostic(
                     "    [warn] stop_reason=length "
                     f"key={options.reservation_key} "
                     f"model={result.model or options.model} "

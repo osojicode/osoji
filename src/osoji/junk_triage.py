@@ -31,6 +31,7 @@ from typing import Any
 from .async_utils import gather_with_buffer
 from .claim_builder import build_claims
 from .config import Config
+from .diagnostics import diagnostic
 from .evidence_builders import BuildContext
 from .findings import Finding
 from .llm.errors import classify_permanent_error
@@ -135,10 +136,9 @@ async def decide_junk_claims(
             for i in indices:
                 results[i] = claims[i].finding  # undecided: verdict stays None
             paths = sorted({claims[i].finding.path for i in indices})
-            print(
+            diagnostic(
                 f"  [error] triage chunk failed ({len(indices)} claim(s), "
                 f"{', '.join(paths)}): {exc}",
-                flush=True,
             )
             return
         tokens["in"] += batch.input_tokens
