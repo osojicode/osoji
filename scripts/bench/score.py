@@ -78,12 +78,17 @@ def _phrases(text: str) -> list[str]:
     return seen
 
 
+def old_line_bounds(row: dict, window: int = 0) -> tuple[int, int]:
+    """Inclusive bounds of the row's old-side span, including grouped hunks."""
+    start = int(row["old_start"])
+    return start - window, start + max(int(row.get("old_len") or 1), 1) - 1 + window
+
+
 def match_findings(row: dict, findings: list[dict], window: int = 5) -> list[dict]:
     """Findings on the row's document that overlap its lines or quote its removed text."""
 
     path = norm_path(row["path"])
-    lo = int(row["old_start"]) - window
-    hi = int(row["old_start"]) + max(int(row.get("old_len") or 1), 1) - 1 + window
+    lo, hi = old_line_bounds(row, window)
     removed = re.sub(r"\s+", " ", " ".join(row.get("minus_text") or [])).lower()
     hits: list[dict] = []
     for f in findings:
