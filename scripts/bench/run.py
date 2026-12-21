@@ -27,6 +27,7 @@ import sys
 import time
 import traceback
 from collections.abc import Callable
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -39,6 +40,16 @@ from bench.score import counting_rows, norm_path  # noqa: E402
 def _git(repo: Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(repo), *args], check=True,
                           capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
+
+
+@contextmanager
+def restore_checkout(repo: Path):
+    """Restore the current branch or detached revision when leaving the batch."""
+    original = _git(repo, "symbolic-ref", "-q", "--short", "HEAD") if _is_on_branch(repo) else _git(repo, "rev-parse", "HEAD")
+    try:
+        yield
+    finally:
+        _git(repo, "checkout", "-q", original)
 
 
 def select_parents(rows: list[dict], *, reader: str | None, max_parents: int | None) -> list[dict]:
@@ -157,9 +168,8 @@ def run_parents(
     """Execute the plan; one JSON per parent under ``out_dir``. Restores the checkout."""
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    original = _git(repo, "symbolic-ref", "-q", "--short", "HEAD") if _is_on_branch(repo) else _git(repo, "rev-parse", "HEAD")
     counts = {"parents_run": 0, "parents_skipped": 0, "parents_failed": 0}
-    try:
+    with restore_checkout(repo):
         for entry in plan:
             parent = entry["parent"]
             out_file = out_dir / f"{parent}.json"
@@ -188,8 +198,6 @@ def run_parents(
                 counts["parents_failed"] += 1
                 (out_dir / f"{parent}.error.txt").write_text(traceback.format_exc(), encoding="utf-8")
                 print(f"  [{parent[:10]}] FAILED (see {parent}.error.txt)", flush=True)
-    finally:
-        _git(repo, "checkout", "-q", original)
     return counts
 
 
