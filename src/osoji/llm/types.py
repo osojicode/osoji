@@ -1,5 +1,6 @@
 """Type definitions for LLM provider abstraction."""
 
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable
@@ -59,6 +60,34 @@ class PromptTooLargeError(RuntimeError):
             f"{estimated_tokens} tokens > {max_input_tokens} maximum "
             f"for {reservation_key} ({model})"
         )
+
+
+class CLIToolExecutionError(RuntimeError):
+    """A CLI reported tool execution or failed to confirm a tool was denied."""
+
+
+class SubscriptionCLIError(RuntimeError):
+    """An error reported by a subscription CLI."""
+
+    def __init__(self, provider: str, exit_code: int, detail: str) -> None:
+        self.provider = provider
+        self.exit_code = exit_code
+        self.detail = detail
+        super().__init__(f"{provider} CLI failed (exit {exit_code}): {detail[:500]}")
+
+    @property
+    def is_rate_limit(self) -> bool:
+        return bool(re.search(
+            r"\b(?:429|too many requests|rate limit(?:ed| exceeded)?|resource_exhausted)\b",
+            self.detail, re.IGNORECASE,
+        ))
+
+    @property
+    def retryable(self) -> bool:
+        return self.is_rate_limit or bool(re.search(
+            r"\b(?:service unavailable|temporarily unavailable|bad gateway|gateway timeout)\b",
+            self.detail, re.IGNORECASE,
+        ))
 
 
 class ProviderPermanentError(RuntimeError):

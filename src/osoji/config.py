@@ -161,6 +161,11 @@ BUILTIN_PROVIDER_MODELS: dict[str, dict[str, str]] = {
         "medium": ANTHROPIC_MODEL_MEDIUM,
         "large": ANTHROPIC_MODEL_LARGE,
     },
+    "codex": {
+        "small": "gpt-6-luna",
+        "medium": "gpt-6.2-sol",
+        "large": "gpt-6.3-astra",
+    },
     "claude-code": {
         "small": ANTHROPIC_MODEL_SMALL,
         "medium": ANTHROPIC_MODEL_MEDIUM,

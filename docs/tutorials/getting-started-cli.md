@@ -23,13 +23,13 @@ Before you begin, make sure you have:
   you do not have one handy, clone an open-source repository with 10-30 source
   files.
 
-- **An LLM API key** from at least one supported provider:
+- **An LLM API key** from a supported provider, or an installed and signed-in subscription CLI:
   - Anthropic (`ANTHROPIC_API_KEY`)
   - OpenAI (`OPENAI_API_KEY`)
   - Google Gemini (`GEMINI_API_KEY`)
   - OpenRouter (`OPENROUTER_API_KEY`)
 
-Export the key in your shell before continuing:
+For an API provider, export its key in your shell before continuing:
 
 ```bash
 export ANTHROPIC_API_KEY=your-api-key-here
@@ -336,6 +336,13 @@ osoji shadow . --provider openai --model gpt-5.2
 osoji shadow . --provider google --model gemini-2.0-flash
 osoji shadow . --provider openrouter --model openai/gpt-5-mini
 ```
+
+For subscription access, select `claude-code` for Claude Code or `codex` for
+OpenAI Codex. Install the CLI and sign in before running osoji, for example
+`osoji shadow . --provider codex`. Calls run with tools denied in an empty
+temporary directory and count against your subscription quota.
+
+See [how each provider's models can be reached](../../README.md#how-each-providers-models-can-be-reached).
 
 ### Force regeneration
 

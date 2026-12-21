@@ -471,6 +471,48 @@ async def test_anthropic_api_key_stripped_from_subprocess_env():
     assert "ANTHROPIC_API_KEY" not in env
 
 
+@pytest.mark.asyncio
+async def test_subprocess_session_and_case_insensitive_key_filter(monkeypatch):
+    monkeypatch.setenv("Anthropic_Api_Key", "sk-test-key")
+    proc = _make_process(json.dumps(_cli_response()).encode())
+    with patch("asyncio.create_subprocess_exec", return_value=proc) as launch:
+        await _provider()._execute_cli(["claude"], "prompt")
+    assert launch.call_args.kwargs["start_new_session"] is (os.name != "nt")
+    assert "ANTHROPIC_API_KEY" not in {key.upper() for key in launch.call_args.kwargs["env"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", [TimeoutError, asyncio.CancelledError])
+async def test_cli_interruption_kills_process_tree(interruption):
+    proc = _make_process(json.dumps(_cli_response()).encode())
+    proc.pid = 12345
+    real_wait_for = asyncio.wait_for
+
+    async def interrupt_communication(awaitable, timeout):
+        if isinstance(awaitable, asyncio.Future):
+            raise interruption
+        return await real_wait_for(awaitable, timeout)
+
+    with (
+        patch("asyncio.create_subprocess_exec", return_value=proc) as launch,
+        patch("asyncio.wait_for", side_effect=interrupt_communication),
+    ):
+        if os.name == "nt":
+            killer = MagicMock(returncode=0, wait=AsyncMock())
+            launch.side_effect = [proc, killer]
+            with pytest.raises(interruption):
+                await _provider()._execute_cli(["claude"], "prompt")
+            assert launch.call_args.args[1:] == ("/PID", str(proc.pid), "/T", "/F")
+            killer.wait.assert_awaited_once()
+        else:
+            import signal
+
+            with patch("os.killpg") as kill_group, pytest.raises(interruption):
+                await _provider()._execute_cli(["claude"], "prompt")
+            kill_group.assert_called_once_with(proc.pid, signal.SIGKILL)
+    proc.kill.assert_called_once()
+
+
 # ------------------------------------------------------------------
 # Prompts always piped via stdin
 # ------------------------------------------------------------------

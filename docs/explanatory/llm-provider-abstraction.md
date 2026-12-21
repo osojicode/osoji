@@ -1,6 +1,6 @@
 # Understanding the LLM Provider Abstraction
 
-Osoji needs to call multiple LLM providers -- Anthropic, OpenAI, Google Gemini, OpenRouter, and Claude Code CLI -- through a single interface. This document explains the architecture that makes that possible, why each design decision was made, and how the pieces assemble at runtime.
+Osoji needs to call multiple LLM providers -- Anthropic, OpenAI, Google Gemini, OpenRouter, Claude Code CLI, and OpenAI Codex CLI -- through a single interface. This document explains the architecture that makes that possible, why each design decision was made, and how the pieces assemble at runtime.
 
 ## Why an abstraction layer?
 
@@ -76,6 +76,15 @@ The fifth provider subclasses `LLMProvider` directly rather than `LiteLLMProvide
 ### The trade-off: native SDK vs. universal adapter
 
 Early in development, each provider had a separate implementation using its native SDK. The current design consolidates all provider logic into `LiteLLMProvider`, with the named wrappers existing only for API key validation and naming. This approach favors broader model coverage and reduced code duplication over SDK-specific optimizations. The `_parse_response` method in `LiteLLMProvider` dynamically detects whether a response is in Anthropic or OpenAI format and dispatches accordingly, so the same code path handles all providers.
+
+### OpenAI Codex CLI
+
+`CodexProvider` requires an installed, signed-in Codex CLI. Calls run with
+tools denied in an empty temporary directory and count against your ChatGPT
+plan's limits. Codex and Claude Code share subprocess handling and structured
+output validation.
+
+See [how each provider's models can be reached](../../README.md#how-each-providers-models-can-be-reached).
 
 ## The decorator pattern: composable middleware
 

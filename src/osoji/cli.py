@@ -114,7 +114,7 @@ def main(ctx: click.Context, verbose: bool, quiet: bool) -> None:
 @main.command()
 @click.argument("path", type=click.Path(exists=True, file_okay=False, path_type=Path), default=".")
 @click.option("--non-interactive", is_flag=True, help="Skip prompts, write templates with placeholders")
-@click.option("--provider", type=_LLM_PROVIDER_CHOICE, default="anthropic", help="LLM provider (determines which API key to configure)")
+@click.option("--provider", type=_LLM_PROVIDER_CHOICE, default="anthropic", help="LLM provider to configure")
 def init(path: Path, non_interactive: bool, provider: str) -> None:
     """Set up osoji for this project.
 

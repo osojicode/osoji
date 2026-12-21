@@ -9,7 +9,10 @@ from ..rate_limiter import RateLimiter
 from .base import LLMProvider
 from .errors import ProviderCircuitBreaker, classify_permanent_error
 from .tokens import TokenCounter, estimate_tokens_offline
-from .types import CompletionOptions, CompletionResult, Message, RateLimitMetadata
+from .types import (
+    CompletionOptions, CompletionResult, Message, ProviderPermanentError,
+    RateLimitMetadata, SubscriptionCLIError,
+)
 
 _MAX_RATE_LIMIT_RETRIES = 3
 
@@ -114,6 +117,15 @@ class RateLimitedProvider(LLMProvider):
                     retry_after=retry_after,
                 )
                 if retry_count >= _MAX_RATE_LIMIT_RETRIES:
+                    if isinstance(exc, SubscriptionCLIError) and exc.is_rate_limit:
+                        permanent = ProviderPermanentError(
+                            f"{exc.provider} CLI rate-limit retries exhausted: {exc}",
+                            provider=exc.provider,
+                            reason="billing",
+                        )
+                        if self._circuit_breaker is not None:
+                            self._circuit_breaker.trip(permanent)
+                        raise permanent from exc
                     raise
                 retry_count += 1
                 continue
@@ -207,6 +219,9 @@ class RateLimitedProvider(LLMProvider):
         return estimate_tokens_offline("\n".join(parts))
 
     def _is_retryable_error(self, exc: BaseException) -> bool:
+        if isinstance(exc, SubscriptionCLIError):
+            return exc.retryable
+
         # Anthropic SDK errors
         try:
             import anthropic as _a
