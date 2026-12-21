@@ -8,7 +8,7 @@ DEFAULT_PROVIDER = "anthropic"
 
 # Known provider prefixes a caller might include in a model string (e.g. "openai/gpt-4").
 # These are stripped before passing the model name to a direct SDK.
-_KNOWN_PREFIXES = {"anthropic", "openai", "gemini", "google", "openrouter", "claude-code"}
+_KNOWN_PREFIXES = {"anthropic", "openai", "gemini", "google", "openrouter", "claude-code", "codex"}
 
 
 @dataclass(frozen=True)
@@ -51,6 +51,7 @@ _PROVIDER_SPECS: dict[str, ProviderSpec] = {
         rate_limit_name="openrouter",
         requires_explicit_model=False,
     ),
+    "codex": ProviderSpec("codex", "OpenAI Codex CLI", "", "codex", False),
     "claude-code": ProviderSpec(
         name="claude-code",
         display_name="Claude Code CLI",

@@ -12,12 +12,15 @@ from .types import (
     PromptTooLargeError,
     RequiredToolCallError,
     ToolSchemaValidationError,
+    CLIToolExecutionError,
+    SubscriptionCLIError,
     CompletionOptions,
     CompletionResult,
     RateLimitMetadata,
 )
 from .base import LLMProvider
 from .anthropic import AnthropicProvider
+from .codex import CodexProvider
 from .claude_code import ClaudeCodeProvider, ClaudeCodeCLIError
 from .google import GoogleProvider
 from .logging import LoggingProvider, TokenStats
@@ -46,6 +49,9 @@ __all__ = [
     "LLMProvider",
     "AnthropicProvider",
     "ClaudeCodeProvider",
+    "CodexProvider",
+    "CLIToolExecutionError",
+    "SubscriptionCLIError",
     "ClaudeCodeCLIError",
     "OpenAIProvider",
     "GoogleProvider",

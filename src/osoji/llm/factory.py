@@ -2,6 +2,7 @@
 
 from .anthropic import AnthropicProvider
 from .base import LLMProvider
+from .codex import CodexProvider
 from .claude_code import ClaudeCodeProvider
 from .google import GoogleProvider
 from .logging import LoggingProvider
@@ -15,6 +16,7 @@ from ..rate_limiter import RateLimiter
 _PROVIDERS: dict[str, type[LLMProvider]] = {
     "anthropic": AnthropicProvider,
     "claude-code": ClaudeCodeProvider,
+    "codex": CodexProvider,
     "google": GoogleProvider,
     "openai": OpenAIProvider,
     "openrouter": OpenRouterProvider,

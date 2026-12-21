@@ -457,6 +457,23 @@ class TestInitCLI:
         env_content = (tmp_path / ".env").read_text()
         assert "GEMINI_API_KEY" in env_content
 
+    def test_init_codex_no_api_key(self, tmp_path):
+        from click.testing import CliRunner
+        from osoji.cli import main
+
+        result = CliRunner().invoke(main, ["init", str(tmp_path), "--non-interactive", "--provider", "codex"])
+        assert result.exit_code == 0, result.output
+        assert "Sign in to OpenAI Codex CLI. No API key needed." in result.output
+        assert "_API_KEY" not in (tmp_path / ".env").read_text()
+        assert tomllib.loads((tmp_path / ".osoji.toml").read_text())["default_provider"] == "codex"
+
+    @patch("click.confirm", return_value=True)
+    @patch("click.prompt", side_effect=[1, "", "myproject"])
+    def test_interactive_codex_no_api_key(self, mock_prompt, mock_confirm, tmp_path, capsys):
+        run_init(root=tmp_path, interactive=True, provider="codex")
+        assert "Sign in to OpenAI Codex CLI. No API key needed." in capsys.readouterr().out
+        assert all("_API_KEY" not in args[0] for args, _ in mock_prompt.call_args_list)
+
     def test_init_help(self):
         from click.testing import CliRunner
         from osoji.cli import main

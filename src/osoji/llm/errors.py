@@ -7,17 +7,18 @@ turns the raw SDK error into a typed :class:`ProviderPermanentError`;
 on the first one so the remaining LLM work short-circuits instead of burning
 wall-clock on doomed calls (osoji issue #160).
 
-Detection prefers structured type/code/status fields the SDKs expose. The one
-place string matching is unavoidable is the anthropic billing 400: it shares
-its status code (400) and error type (``invalid_request_error``) with ordinary
-malformed requests, so the only reliable signal is the message. That matching
-is scoped narrowly — a small set of billing-specific phrases, and only on
-client (4xx) errors — so transient failures keep their existing retry path.
+Detection prefers structured type, code, and status fields from SDKs.
+Anthropic's billing 400 shares its status and type with malformed requests,
+so billing phrases distinguish it within client errors. Subscription CLI
+errors use diagnostic text to distinguish account failures from transient
+limits.
 """
 
 from __future__ import annotations
 
-from .types import ProviderPermanentError
+import re
+
+from .types import ProviderPermanentError, SubscriptionCLIError
 
 # Billing-specific phrases. Deliberately narrow: each is a settled billing
 # phrase that does not appear in transient or rate-limit error text.
@@ -108,10 +109,43 @@ def classify_permanent_error(exc: BaseException) -> ProviderPermanentError | Non
     Returns a :class:`ProviderPermanentError` for billing/credit exhaustion and
     auth/permission failures (which every retry reproduces); returns ``None``
     for everything else — transient errors, malformed requests, rate limits —
-    so their existing type and handling are preserved.
+    so their existing type and handling are preserved. Subscription CLI quota
+    messages indicate a permanent failure when they describe account or plan
+    exhaustion. Per-minute and per-request-window limits can clear on retry.
     """
     if isinstance(exc, ProviderPermanentError):
         return exc
+
+    if isinstance(exc, SubscriptionCLIError):
+        # Quota and sign-in messages describe the account, while a bare
+        # rate limit (including 429 or RESOURCE_EXHAUSTED) can clear on retry.
+        detail = exc.detail.lower()
+        if re.search(
+            r"\b(?:not (?:(?:logged|signed) in|authenticated)|sign[- ]in required|login required|"
+            r"please (?:sign|log) in|unauthenticated|authentication required|401 unauthorized|"
+            r"run [`'\"]?codex login)\b",
+            detail,
+        ):
+            reason = "auth"
+        elif any(
+            re.search(
+                r"\b(?:(?:subscription|account) quota (?:exhausted|reached|exceeded)|"
+                r"(?:hit|reached|exceeded) (?:your |the )?usage limit|"
+                r"usage[ _]limit[ _](?:reached|exceeded)|insufficient_quota)\b",
+                line,
+            ) and not re.search(
+                r"\b(?:per[- ]minute|per[- ]request(?:[- ]window)?|request[- ]window)\b", line,
+            )
+            for line in detail.splitlines()
+        ):
+            reason = "billing"
+        else:
+            return None
+        return ProviderPermanentError(
+            f"{exc.provider} permanent {reason} failure: {_detail(exc)[:200]}",
+            provider=exc.provider,
+            reason=reason,
+        )
 
     status = _status_code(exc)
     type_name = type(exc).__name__

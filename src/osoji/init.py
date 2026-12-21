@@ -25,6 +25,7 @@ _PROVIDER_MENU: list[tuple[str, str]] = [
     ("google", "Gemini models, built-in defaults"),
     ("openrouter", "Multi-provider gateway, built-in defaults"),
     ("claude-code", "Uses your Claude Code subscription (no API key needed)"),
+    ("codex", "Uses your OpenAI Codex subscription (no API key needed)"),
 ]
 
 
@@ -480,7 +481,9 @@ def run_init(
 
         if provider == "claude-code":
             click.echo("   Claude Code uses your existing subscription. No API key needed.")
-        elif api_key_env:
+        elif not api_key_env:
+            click.echo(f"   Sign in to {spec.display_name}. No API key needed.")
+        else:
             if api_key_env in existing_keys:
                 click.echo(f"   Skipping {api_key_env} in .env (already set)")
             elif click.confirm(f"   Set {api_key_env}?", default=True):
@@ -504,11 +507,13 @@ def run_init(
                     click.echo(f"   {click.style('ok', fg='green')} Added {a['key']} to .env")
                 else:
                     click.echo(f"   Skipping {a['key']} in .env ({a['reason']})")
-        elif not existing_keys and provider != "claude-code":
+        elif not existing_keys and api_key_env:
             click.echo("   No secrets configured.")
     else:
         if api_key_env:
             env_values[api_key_env] = ""
+        elif provider != "claude-code":
+            click.echo(f"   Sign in to {spec.display_name}. No API key needed.")
         env_values["OSOJI_TOKEN"] = ""
         actions = merge_dotenv(root, env_values)
         for a in actions:

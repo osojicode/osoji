@@ -752,6 +752,8 @@ osoji shadow . --provider google --model gemini-2.0-flash
 osoji shadow . --provider openrouter --model openai/gpt-5-mini
 ```
 
+See [how each provider's models can be reached](../../README.md#how-each-providers-models-can-be-reached).
+
 ### TOML configuration for defaults
 
 Instead of passing flags every time, set defaults in TOML config files:

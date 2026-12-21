@@ -104,7 +104,7 @@ Use `osoji <command> --help` for full options.
 
 osoji is BYOK — bring your own key. It defaults to Anthropic but supports OpenAI, Google, and OpenRouter.
 
-Set your API key and go:
+For API providers, set your API key:
 
 ```bash
 export ANTHROPIC_API_KEY=your-key-here
@@ -164,10 +164,37 @@ findings. There's no built-in catalog and no default excludes — this is an
 explicit, per-project scope decision you declare, not a heuristic osoji
 applies on your behalf.
 
+### Subscription CLI providers
+
+| Provider | Installed CLI | Optional executable override |
+| --- | --- | --- |
+| `claude-code` | Claude Code (`claude`) | `OSOJI_CLAUDE_PATH` |
+| `codex` | OpenAI Codex (`codex`) | `OSOJI_CODEX_PATH` |
+
+Install the CLI and sign in before running osoji. Select the backend with
+`osoji init --provider codex` or set `OSOJI_PROVIDER` to the provider name.
+Codex calls run with tools denied in an empty temporary directory. Usage counts
+against your ChatGPT plan's limits.
+
+### How each provider's models can be reached
+
+The options differ between providers because each provider sets its own rules for access, not because of a choice made in osoji.
+
+This table is a best-effort reading of each provider's published terms as of December 2026. It is not legal advice, and terms change. Before you use a route, read the provider's current terms yourself and decide whether your use fits them; that responsibility is yours.
+
+| Provider | API route | Subscription CLI route | What shapes it |
+|---|---|---|---|
+| Anthropic | `anthropic`: API key in `ANTHROPIC_API_KEY`. Anthropic also offers a browser sign-in for API use (`ant auth login`); osoji does not support it yet. | `claude-code`: runs your installed Claude Code CLI under your own sign-in. Supported. | Anthropic documents a non-interactive mode for Claude Code ([headless mode](https://code.claude.com/docs/en/headless)). How non-interactive use counts against a plan is set by Anthropic and has changed over time; see [legal and compliance](https://code.claude.com/docs/en/legal-and-compliance). |
+| OpenAI | `openai`: API key in `OPENAI_API_KEY`. OpenAI offers no browser sign-in for API use; its keyless route is [workload identity federation](https://developers.openai.com/api/docs/guides/workload-identity-federation) for CI and cloud workloads, which osoji does not support yet. | `codex`: runs your installed Codex CLI (`codex exec`) under your own ChatGPT sign-in. Supported. | OpenAI documents `codex exec` for scripts and CI ([non-interactive mode](https://developers.openai.com/codex/noninteractive)) and recommends API keys for automation. The [Terms of Use](https://openai.com/policies/terms-of-use/) and [Usage Policies](https://openai.com/policies/usage-policies/) apply; plan limits apply, and on some plans conversations may be used to improve models unless you turn that off. |
+| Google | `google`: API key in `GEMINI_API_KEY`. Google also offers sign-in through Vertex AI (`gcloud auth application-default login` with a Google Cloud project); osoji does not support it yet. | Antigravity CLI: **not offered.** An adapter exists and is held back. | Google's [Antigravity terms](https://antigravity.google/terms) (section 6) allow running the unmodified CLI headless but prohibit "repurposing the Antigravity harness to act as a raw model proxy for an external agent loop or inference backend". Whether osoji's use falls under that wording is not settled, so the route stays off. |
+| OpenRouter | `openrouter`: API key in `OPENROUTER_API_KEY`, through the same adapter as OpenAI with a different address. | None. OpenRouter has no subscription CLI. | OpenRouter is an API service; its own [terms](https://openrouter.ai/terms) and those of the model you choose apply. |
+
+The subscription CLI routes send single prompts to the vendor's own unmodified command-line tool with its tools switched off, in an empty temporary directory. osoji never reads or stores the tool's sign-in. Usage counts against your subscription's limits, and each vendor's terms for that tool apply to you.
+
 ## Requirements
 
 - Python 3.11+
-- An LLM API key (Anthropic recommended, OpenAI and Google also supported)
+- An LLM API key or a signed-in subscription CLI
 
 ## Links
 

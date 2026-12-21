@@ -9,7 +9,7 @@ import os
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .llm.registry import normalize_provider_name
 
@@ -122,6 +122,7 @@ CLAUDE_CODE_DEFAULTS = RateLimiterConfig(
 _PROVIDER_DEFAULTS = {
     "anthropic": ANTHROPIC_DEFAULTS,
     "claude-code": CLAUDE_CODE_DEFAULTS,
+    "codex": replace(CLAUDE_CODE_DEFAULTS, name="codex"),
     "openai": OPENAI_DEFAULTS,
     "google": GOOGLE_DEFAULTS,
     "openrouter": OPENROUTER_DEFAULTS,
