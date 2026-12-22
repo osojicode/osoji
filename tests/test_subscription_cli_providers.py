@@ -434,3 +434,21 @@ def test_cli_child_environment_drops_every_credential_variable(monkeypatch):
     assert not [name for name in secrets if name in captured]
     assert "secret-value" not in captured.values()
     assert captured["OSOJI_UNRELATED_SETTING"] == "kept"
+
+
+def test_cli_child_environment_drops_credentials_by_what_they_denote(monkeypatch):
+    from osoji.llm._cli_base import child_environment
+
+    dropped = ["CODEX_API_KEY", "GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "SOME_VENDOR_APIKEY",
+               "DB_PASSWORD", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "NPM_TOKEN_FILE"]
+    kept = ["PATH", "TOKENIZERS_PARALLELISM", "CODEX_HOME", "OSOJI_CODEX_PATH", "KEYBOARD_LAYOUT"]
+    for name in dropped:
+        monkeypatch.setenv(name, "secret-value")
+    for name in kept:
+        monkeypatch.setenv(name, "plain")
+    env = {key.upper() for key in child_environment()}
+    assert not [name for name in dropped if name in env]
+    assert all(name in env for name in kept)
+    claude_env = {key.upper() for key in child_environment({"ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"})}
+    assert {"ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"} <= claude_env
+    assert "GH_TOKEN" not in claude_env and "CODEX_API_KEY" not in claude_env

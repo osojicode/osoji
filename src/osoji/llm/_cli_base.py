@@ -38,15 +38,30 @@ logger = logging.getLogger(__name__)
 
 _MAX_TOOL_VALIDATION_ATTEMPTS = 3
 _DEFAULT_LLM_TIMEOUT = 1200
-# Credentials a subscription CLI must not inherit: API keys (so a call cannot
-# bill a key), and tokens or credential files for any vendor or for osoji
-# itself (so they are not handed to another program).
+# A subscription CLI inherits no credentials: not API keys (so a call cannot
+# bill a key), and not tokens, secrets or credential files for any vendor or
+# for osoji itself (so they are not handed to another program). Names are
+# matched by what they denote, plus the few that fit no pattern. A provider
+# may keep the variables its own CLI signs in with.
+_CREDENTIAL_NAME = re.compile(
+    r"(?:^|_)(?:API_?KEY|ACCESS_KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?)(?:_|$)"
+)
 API_KEYS = frozenset({
     "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY",
     "OPENROUTER_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_IDENTITY_TOKEN",
     "ANTHROPIC_IDENTITY_TOKEN_FILE", "GOOGLE_APPLICATION_CREDENTIALS",
-    "OSOJI_OPENAI_SUBJECT_TOKEN_FILE", "OSOJI_TOKEN",
+    "OSOJI_OPENAI_SUBJECT_TOKEN_FILE", "OSOJI_TOKEN", "CODEX_API_KEY",
 })
+
+
+def child_environment(keep: frozenset[str] | set[str] = frozenset()) -> dict[str, str]:
+    """The environment for a CLI child: the parent's, minus credentials."""
+    kept = {name.upper() for name in keep}
+    return {
+        key: value for key, value in os.environ.items()
+        if key.upper() in kept
+        or (key.upper() not in API_KEYS and not _CREDENTIAL_NAME.search(key.upper()))
+    }
 
 
 class CLIProvider(LLMProvider):
@@ -336,9 +351,9 @@ async def _kill_tree(proc: asyncio.subprocess.Process, env: dict[str, str]) -> N
 
 async def run_cli(
     args: list[str], prompt: str, cwd: str | Path, timeout: int, display_name: str,
-    *, api_keys: frozenset[str] | set[str] = API_KEYS,
+    *, keep_env: frozenset[str] | set[str] = frozenset(),
 ) -> tuple[int, str, str]:
-    env = {key: value for key, value in os.environ.items() if key.upper() not in api_keys}
+    env = child_environment(keep_env)
     proc = await asyncio.create_subprocess_exec(
         *args, cwd=str(cwd), env=env, start_new_session=os.name != "nt",
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
