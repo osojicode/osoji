@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import sys
+import tarfile
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
+from urllib import error, request
+
+from packaging.markers import default_environment
 
 import pytest
 
@@ -669,6 +676,344 @@ def test_report_appends_to_the_actions_step_summary(temp_dir, monkeypatch):
 
 
 # --- collection -----------------------------------------------------------
+
+
+def make_distribution(directory: Path, license_headers: str, kind: str, *,
+                      metadata_version="2.4", name="demo", version="1.0",
+                      metadata_count=1) -> Path:
+    metadata = f"Metadata-Version: {metadata_version}\nName: {name}\nVersion: {version}\n{license_headers}\n"
+    if kind == "wheel":
+        path = directory / "demo-1.0-cp312-cp312-emscripten_wasm32.whl"
+        with zipfile.ZipFile(path, "w") as archive:
+            for index in range(metadata_count):
+                archive.writestr(f"demo-{index}.dist-info/METADATA", metadata)
+            archive.writestr("demo-1.0.dist-info/licenses/LICENSE", "License text")
+            archive.writestr("demo/_native.so", b"")
+            archive.writestr("demo.libs/libexample.so.1", b"")
+    else:
+        files = {
+            f"demo-{index}/PKG-INFO": metadata for index in range(metadata_count)
+        }
+        files.update({
+            "demo-0/LICENSE": "License text",
+            "demo-0/setup.py": "raise RuntimeError('setup.py ran')",
+            "demo-0/demo.egg-info/PKG-INFO": "License: GPL-3.0-only\n",
+        })
+        if kind == "zip":
+            path = directory / "demo-1.0.zip"
+            with zipfile.ZipFile(path, "w") as archive:
+                for name, contents in files.items():
+                    archive.writestr(name, contents)
+        else:
+            path = directory / "demo-1.0.tar.gz"
+            with tarfile.open(path, "w:gz") as archive:
+                for name, contents in files.items():
+                    data = contents.encode("utf-8")
+                    member = tarfile.TarInfo(name)
+                    member.size = len(data)
+                    archive.addfile(member, io.BytesIO(data))
+    return path
+
+
+def installed_collection(sys_platform, packages=(), lock="req.lock"):
+    platform = {"linux": "Linux", "win32": "Windows"}[sys_platform]
+    part = collection("runtime", list(packages), platform=platform, lock=lock)
+    part["marker_environment"] = {
+        **default_environment(), "sys_platform": sys_platform, "platform_system": platform,
+    }
+    return part
+
+
+@pytest.fixture
+def archive_fetches(monkeypatch):
+    def stub(archives=(), *, extra_files=(), index_error=None, file_error=None):
+        files = {
+            f"https://files.pythonhosted.org/{path.name}": (path.read_bytes(), digest)
+            for path, digest in archives
+        }
+        entries = [
+            {"filename": url.rsplit("/", 1)[1], "url": url, "hashes": {"sha256": digest},
+             "requires-python": ">=99"}
+            for url, (_, digest) in files.items()
+        ]
+        calls = []
+
+        def fetch(req, **kwargs):
+            url = req.full_url
+            calls.append(url)
+            if url == "https://pypi.org/simple/demo/":
+                assert req.get_header("Accept") == "application/vnd.pypi.simple.v1+json"
+                if index_error:
+                    raise index_error
+                return io.BytesIO(json.dumps({"files": entries + list(extra_files)}).encode())
+            if file_error:
+                raise file_error
+            return io.BytesIO(files[url][0])
+
+        monkeypatch.setattr(request.OpenerDirector, "open", lambda self, req, **kw: fetch(req, **kw))
+        return calls
+
+    return stub
+
+
+@pytest.fixture
+def collect_archive(temp_dir, monkeypatch):
+    monkeypatch.chdir(temp_dir)
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    installed = temp_dir / "installed"
+    installed.mkdir()
+    out = temp_dir / "distributions.json"
+
+    def collect(lock_text, prior=None, lock="./req.lock"):
+        (temp_dir / "req.lock").write_text(lock_text, encoding="utf-8")
+        if prior is None:
+            prior = [installed_collection("linux"), installed_collection("win32")]
+        for i, part in enumerate(prior):
+            (installed / f"{i}.json").write_text(json.dumps(part), encoding="utf-8")
+        assert ls.main(["collect-distributions", "--scope", "runtime", "--title", "Runtime",
+                        "--lock", lock, "--inputs", str(installed), "--out", str(out)]) == 0
+        return json.loads(out.read_text(encoding="utf-8"))
+
+    return collect
+
+
+def archive_pin(digest: str) -> str:
+    return ("demo==1.0 ; python_full_version >= '3.12' and sys_platform == 'emscripten' "
+            + "\\" + f"\n    --hash=sha256:{digest}\n")
+
+
+@pytest.mark.parametrize("kind, headers, status, source, message", [
+    ("wheel", "License-Expression: MIT\nLicense-File: LICENSE\n"
+              "Classifier: License :: OSI Approved :: MIT License\n",
+     "allowed", "license-expression", ""),
+    ("wheel", "License-Expression: GPL-3.0-only\n",
+     "not-allowed", "license-expression", "not on the allow list: GPL-3.0-only"),
+    ("wheel", "", "unknown", "", "no license declared in the package metadata"),
+    ("sdist", "License: MIT\n", "allowed", "license-field", ""),
+    ("sdist", "Classifier: License :: OSI Approved :: BSD License\n", "allowed", "override", ""),
+])
+def test_archive_license_uses_the_report_policy(
+    temp_dir, collect_archive, archive_fetches, kind, headers, status, source, message,
+):
+    archive = make_distribution(temp_dir, headers, kind)
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+
+    archive_fetches([(archive, digest)])
+    part = collect_archive(archive_pin(digest))
+    assert part["platform"] == "Read from distribution (not installed)"
+    # Exercise the normal report CLI with a version-bound override.
+    (temp_dir / "policy.toml").write_text(
+        'allow = ["MIT"]\n[overrides.demo]\nversion = "1.0"\ndeclared = "BSD License"\n'
+        'license = "MIT"\nreason = "License file reviewed"\n', encoding="utf-8")
+    assert ls.main(["report", "--inputs", str(temp_dir), "--require-scope", "runtime",
+                    "--policy", "policy.toml", "--markdown", "report.md",
+                    "--json", "report.json"]) == (status != "allowed")
+    report = json.loads((temp_dir / "report.json").read_text(encoding="utf-8"))
+    (scope,) = report["scopes"]
+    (package,) = scope["packages"]
+    assert (scope["pins"], scope["pins_covered"]) == (1, 1)
+    assert (package["distribution_type"], package["status"], package["source"]) == (kind, status, source)
+    assert package["platforms"] == [part["platform"]]
+    if message:
+        assert any("demo 1.0" in problem and message in problem for problem in report["problems"])
+    assert package["license_files"] == ["LICENSE"]
+    if kind == "wheel":
+        assert package["binaries"] == ["demo/_native.so"]
+        assert package["vendored_libraries"] == ["demo.libs/libexample.so.1"]
+    markdown = (temp_dir / "report.md").read_text(encoding="utf-8")
+    assert f"demo 1.0 (runtime): read from a pinned {kind} (not installed)." in markdown
+
+
+def test_archive_hash_mismatch_precedes_metadata_read(temp_dir, collect_archive, archive_fetches):
+    pinned = make_distribution(temp_dir, "License-Expression: MIT\n", "wheel")
+    digest = hashlib.sha256(pinned.read_bytes()).hexdigest()
+    pinned.write_bytes(b"corrupt download")
+    archive_fetches([(pinned, digest)])
+    with pytest.raises(SystemExit, match=r"demo==1\.0:.*SHA-256 hash mismatch"):
+        collect_archive(archive_pin(digest))
+
+
+@pytest.mark.parametrize("stage", ["index", "file"])
+@pytest.mark.parametrize("failure, message", [
+    (error.URLError("connection timed out"), "connection timed out"),
+    (error.HTTPError("https://pypi.org/", 503, "Unavailable", None, None), "HTTP Error 503"),
+])
+def test_archive_fetch_failure_names_the_pin_and_reason(
+    temp_dir, collect_archive, archive_fetches, stage, failure, message,
+):
+    archive = make_distribution(temp_dir, "License: MIT\n", "wheel")
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    archive_fetches([(archive, digest)], **{f"{stage}_error": failure})
+    with pytest.raises(SystemExit, match=rf"demo==1\.0: distribution download failed: .*{message}"):
+        collect_archive(archive_pin(digest))
+
+
+@pytest.mark.parametrize("wanted", ["wheel", "sdist", "zip"])
+def test_simple_api_selects_exact_hash_and_prefers_a_wheel(
+    temp_dir, collect_archive, archive_fetches, wanted,
+):
+    wheel = make_distribution(temp_dir, "License-Expression: MIT\n", "wheel")
+    sdist = make_distribution(temp_dir, "License: MIT\n", wanted if wanted == "zip" else "sdist")
+    wheel_hash = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    sdist_hash = hashlib.sha256(sdist.read_bytes()).hexdigest()
+    calls = archive_fetches([(sdist, sdist_hash), (wheel, wheel_hash)], extra_files=[{
+        "filename": "demo-9.0-py3-none-any.whl",
+        "url": "https://files.pythonhosted.org/demo-9.0-py3-none-any.whl",
+        "hashes": {"sha256": sdist_hash},
+    }])
+    lock = archive_pin(sdist_hash)
+    if wanted == "wheel":
+        lock = lock.rstrip() + " " + chr(92) + f"\n    --hash=sha256:{wheel_hash}\n"
+    part = collect_archive(lock)
+    expected = wheel if wanted == "wheel" else sdist
+    assert calls == ["https://pypi.org/simple/demo/", f"https://files.pythonhosted.org/{expected.name}"]
+    assert part["packages"][0]["distribution_type"] == ("wheel" if wanted == "wheel" else "sdist")
+
+
+def test_simple_api_requires_a_matching_hash(collect_archive, archive_fetches):
+    calls = archive_fetches(extra_files=[{
+        "filename": "demo-1.0-py3-none-any.whl",
+        "url": "https://files.pythonhosted.org/demo-1.0-py3-none-any.whl",
+        "hashes": {"sha256": "1" * 64},
+    }])
+    with pytest.raises(SystemExit, match="no file for this version matches the pinned hashes"):
+        collect_archive(archive_pin("0" * 64))
+    assert calls == ["https://pypi.org/simple/demo/"]
+
+
+def test_simple_api_refuses_http_archive_url(collect_archive, archive_fetches):
+    digest = "0" * 64
+    calls = archive_fetches(extra_files=[{
+        "filename": "demo-1.0-py3-none-any.whl",
+        "url": "http://files.pythonhosted.org/demo-1.0-py3-none-any.whl",
+        "hashes": {"sha256": digest},
+    }])
+    with pytest.raises(SystemExit, match="HTTPS"):
+        collect_archive(archive_pin(digest))
+    assert calls == ["https://pypi.org/simple/demo/"]
+
+
+@pytest.mark.parametrize("target", ["win32", "linux"])
+def test_pin_missing_from_applicable_platform_stays_unscanned(
+    temp_dir, collect_archive, archive_fetches, target,
+):
+    archive = make_distribution(temp_dir, "License-Expression: MIT\n", "wheel")
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    calls = archive_fetches([(archive, digest)])
+    base = pkg("base", license_expression="MIT")
+    prior = [installed_collection(platform, [base]) for platform in ("linux", "win32")]
+    part = collect_archive(
+        f"base==1.0\ndemo==1.0 ; sys_platform == '{target}' --hash=sha256:{digest}\n", prior,
+    )
+    assert part["packages"] == []
+    assert calls == []
+    (scope,) = ls.build_scopes(prior + [part], temp_dir, POLICY)
+    assert scope["problems"] == ["pinned in req.lock but not scanned: demo==1.0"]
+    assert scope["platforms"] == ["Linux", "Windows"]
+
+
+def test_installed_pin_and_applicable_duplicate_marker_are_not_downloaded(collect_archive, archive_fetches):
+    calls = archive_fetches()
+    prior = [installed_collection("linux"), installed_collection("win32", [pkg()])]
+    lock = (
+        archive_pin("0" * 64)
+        + "unconditional==1.0\n"
+        + "multi==1.0 ; sys_platform == 'emscripten'\n"
+        + "multi==1.0 ; sys_platform == 'win32'\n"
+    )
+    assert collect_archive(lock, prior)["packages"] == []
+    assert calls == []
+
+
+def test_collect_records_complete_marker_environment(temp_dir, monkeypatch):
+    from importlib import metadata
+
+    monkeypatch.setattr(metadata, "distributions", lambda: [])
+    out = temp_dir / "installed.json"
+    assert ls.main(["collect", "--scope", "runtime", "--title", "Runtime", "--out", str(out)]) == 0
+    assert json.loads(out.read_text(encoding="utf-8"))["marker_environment"] == default_environment()
+
+
+@pytest.mark.parametrize("missing_key", [None, "sys_platform"])
+def test_installed_collection_requires_complete_marker_environment(collect_archive, missing_key):
+    part = installed_collection("win32")
+    if missing_key is None:
+        del part["marker_environment"]
+    else:
+        del part["marker_environment"][missing_key]
+    with pytest.raises(SystemExit, match="marker environment"):
+        collect_archive("demo==1.0\n", [part])
+
+
+def test_distribution_collection_requires_matching_installed_lock(collect_archive):
+    with pytest.raises(SystemExit, match="no installed collection.*req.lock"):
+        collect_archive("demo==1.0\n", [installed_collection("linux", lock="other.lock")])
+
+
+def test_distribution_pin_requires_sha256_hash(collect_archive, archive_fetches):
+    calls = archive_fetches()
+    with pytest.raises(SystemExit, match="demo==1.0: no SHA-256 hashes"):
+        collect_archive("demo==1.0 ; sys_platform == 'emscripten' --hash=sha512:abcd\n")
+    assert calls == []
+
+
+@pytest.mark.parametrize("identity", [{"name": "other"}, {"version": "2.0"}])
+def test_archive_metadata_must_identify_pinned_release(
+    temp_dir, collect_archive, archive_fetches, identity,
+):
+    archive = make_distribution(temp_dir, "License: MIT\n", "wheel", **identity)
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    archive_fetches([(archive, digest)])
+    with pytest.raises(SystemExit, match="archive metadata identifies"):
+        collect_archive(archive_pin(digest))
+
+
+@pytest.mark.parametrize("kind, filename", [("wheel", "METADATA"), ("sdist", "PKG-INFO")])
+@pytest.mark.parametrize("count", [0, 2])
+def test_archive_requires_one_top_level_metadata_file(
+    temp_dir, collect_archive, archive_fetches, kind, filename, count,
+):
+    archive = make_distribution(temp_dir, "License: MIT\n", kind, metadata_count=count)
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    archive_fetches([(archive, digest)])
+    with pytest.raises(SystemExit, match=f"exactly one top-level {filename}"):
+        collect_archive(archive_pin(digest))
+
+
+@pytest.mark.parametrize("version, dynamic", [
+    ("2.1", ""), ("2.2", "License"), ("2.2", "License-Expression"),
+    ("2.2", "license-file"), ("2.2", "Classifier"),
+])
+def test_unreliable_sdist_license_metadata_fails(
+    temp_dir, collect_archive, archive_fetches, version, dynamic,
+):
+    headers = "License: MIT\n" + (f"Dynamic: {dynamic}\n" if dynamic else "")
+    archive = make_distribution(temp_dir, headers, "sdist", metadata_version=version)
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    archive_fetches([(archive, digest)])
+    with pytest.raises(SystemExit, match="sdist license metadata is not reliable"):
+        collect_archive(archive_pin(digest))
+
+
+def test_collect_distributions_requires_packaging(collect_archive, monkeypatch):
+    monkeypatch.setitem(sys.modules, "packaging", None)
+    monkeypatch.setitem(sys.modules, "packaging.markers", None)
+    with pytest.raises(SystemExit, match="requires packaging"):
+        collect_archive("demo==1.0\n")
+
+
+def test_license_workflow_installs_tools_and_collects_distributions_before_report():
+    workflow = (REPO_ROOT / ".github/workflows/license-scan.yml").read_text(encoding="utf-8")
+    job = workflow.split("\n  license-scan:\n", 1)[1].split("\n  dependency-review:", 1)[0]
+    install = job.index("pip install --require-hashes -r requirements-tools.lock")
+    download = job.index("uses: actions/download-artifact@")
+    collect = job.index("python scripts/license_scan.py collect-distributions")
+    report = job.index("python scripts/license_scan.py report")
+    assert install < collect < report and download < collect
+    for scope, lock in [("runtime", "requirements.lock"), ("dev", "requirements-dev.lock"),
+                        ("tools", "requirements-tools.lock")]:
+        assert f"scan_distributions {scope} {lock} " in job[collect:report]
+        assert f"--require-scope {scope}" in job[report:]
 
 
 class FakeMetadata(dict):

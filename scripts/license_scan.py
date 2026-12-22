@@ -1,14 +1,18 @@
 """Dependency license scan.
 
-Collects the license each installed dependency declares, then checks every
+Collects the license each dependency declares, then checks every
 one against the allow list in ``.github/license-policy.toml``.
-
-Three steps, each a subcommand:
 
 ``collect``
     Run with the interpreter of the environment being scanned. Records, for
     every installed distribution, the license metadata it declares, the
-    license files it ships and any compiled files it contains.
+    license files it ships and any compiled files it contains. Records the
+    interpreter's marker environment alongside the packages.
+
+``collect-distributions``
+    Uses packaging to evaluate pins against the recorded marker environments.
+    Uses PyPI's JSON Simple API to find archives for pins excluded everywhere,
+    verifying the downloaded bytes against hashes in the lock.
 
 ``collect-npm``
     The same for an installed ``node_modules`` tree.
@@ -19,7 +23,7 @@ Three steps, each a subcommand:
     Exits 1 when a package has a license that is not allowed, a license that
     cannot be determined, or when a pinned package was not scanned at all.
 
-Standard library only, so the scan adds no dependencies of its own.
+Installed collection and reporting use the standard library only.
 
 What this does not do: it reads the license a package *declares*. It does not
 read source files for license headers, and it cannot see the licenses of
@@ -30,15 +34,23 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import hashlib
 import json
 import os
 import platform
 import re
+import shutil
 import sys
+import tarfile
+import tempfile
 import tomllib
+import zipfile
 from collections import defaultdict
+from email import message_from_string
 from pathlib import Path
 from typing import Any, Iterable
+from urllib import request
+from urllib.parse import urljoin, urlsplit
 
 # ---------------------------------------------------------------------------
 # Names and lock files
@@ -62,12 +74,24 @@ def parse_lock(text: str) -> set[tuple[str, str]]:
     A universal lock can pin one name at two versions under different
     markers, so pins are pairs, not a name-to-version mapping.
     """
-    pins: set[tuple[str, str]] = set()
+    return {pin for pin, _, _ in _lock_entries(text)}
+
+
+def _lock_entries(text: str) -> Iterable[tuple[tuple[str, str], str | None, set[str]]]:
+    """Read uv/pip-style lock pins, joining continuation lines before parsing."""
+    text = re.sub(r"\\\r?\n", " ", text)
     for line in text.splitlines():
+        line = re.split(r"(?:^|\s+)#", line, maxsplit=1)[0].strip()
         match = _PIN_RE.match(line)
         if match:
-            pins.add((normalize_name(match.group(1)), match.group(2)))
-    return pins
+            pin = normalize_name(match[1]), match[2]
+            requirement, *options = re.split(r"\s+--hash(?:=|\s+)", line)
+            _, separator, marker = requirement.partition(";")
+            hashes = {
+                digest[1].lower() for option in options
+                if (digest := re.match(r"sha256:([0-9a-fA-F]{64})(?:\s|$)", option))
+            }
+            yield pin, marker.strip() if separator else None, hashes
 
 
 _NPM_REGISTRY = "https://registry.npmjs.org/"
@@ -547,15 +571,7 @@ def _is_vendored_library(path: str) -> bool:
 
 def describe_distribution(dist: Any) -> dict[str, Any]:
     """License-relevant facts about one ``importlib.metadata`` distribution."""
-    meta = dist.metadata
     files = [str(f).replace("\\", "/") for f in (dist.files or [])]
-    license_files = list(meta.get_all("License-File") or [])
-    if not license_files:
-        license_files = [
-            f.rsplit("/", 1)[-1]
-            for f in files
-            if ".dist-info/" in f and _LICENSE_FILE_RE.search(f.rsplit("/", 1)[-1])
-        ]
     # On Windows pip writes a small .exe launcher next to the interpreter for
     # every console script. Those are generated at install time, not shipped
     # by the package, so they are not counted as its compiled code.
@@ -568,10 +584,24 @@ def describe_distribution(dist: Any) -> dict[str, Any]:
         name = path.rsplit("/", 1)[-1].lower()
         return path.startswith("../") and name.removesuffix(".exe") in launchers
 
-    binaries = sorted(f for f in files if _is_binary(f) and not is_launcher(f))
+    return _describe_python_metadata(dist.metadata, dist.version,
+                                     [f for f in files if not is_launcher(f)])
+
+
+def _describe_python_metadata(meta: Any, version: str, files: list[str],
+                              *, sdist: bool = False) -> dict[str, Any]:
+    license_files = list(meta.get_all("License-File") or [])
+    if not license_files:
+        license_files = [
+            f.rsplit("/", 1)[-1]
+            for f in files
+            if ((".dist-info/" in f) or (sdist and "/" not in f))
+            and _LICENSE_FILE_RE.search(f.rsplit("/", 1)[-1])
+        ]
+    binaries = sorted(f for f in files if _is_binary(f))
     return {
         "name": normalize_name(meta["Name"]),
-        "version": dist.version,
+        "version": version,
         "license_expression": meta.get("License-Expression"),
         "license": meta.get("License"),
         "classifiers": [c for c in (meta.get_all("Classifier") or []) if c.startswith("License ::")],
@@ -581,12 +611,210 @@ def describe_distribution(dist: Any) -> dict[str, Any]:
     }
 
 
+def marker_environment() -> dict[str, str]:
+    """Record the platform and interpreter values used by packaging markers."""
+    version = sys.implementation.version
+    implementation_version = f"{version.major}.{version.minor}.{version.micro}"
+    if version.releaselevel != "final":
+        implementation_version += f"{version.releaselevel[0]}{version.serial}"
+    return {
+        "implementation_name": sys.implementation.name,
+        "implementation_version": implementation_version,
+        "os_name": os.name,
+        "platform_machine": platform.machine(),
+        "platform_release": platform.release(),
+        "platform_system": platform.system(),
+        "platform_version": platform.version(),
+        "python_full_version": platform.python_version(),
+        "platform_python_implementation": platform.python_implementation(),
+        "python_version": ".".join(platform.python_version_tuple()[:2]),
+        "sys_platform": sys.platform,
+    }
+
+
 def cmd_collect(args: argparse.Namespace) -> int:
     from importlib import metadata
 
     packages = [describe_distribution(d) for d in metadata.distributions()]
     packages.sort(key=lambda p: p["name"])
-    _write_collection(args, "pypi", packages)
+    _write_collection(args, "pypi", packages, environment=marker_environment())
+    return 0
+
+
+_ARCHIVE_PLATFORM = "Read from distribution (not installed)"
+
+
+def excluded_pins(
+    lock: Path, installed: set[tuple[str, str]], environments: list[dict[str, str]],
+) -> dict[tuple[str, str], set[str]]:
+    """Find uncovered pins whose markers exclude every installed environment."""
+    from packaging.markers import Marker
+
+    excluded: dict[tuple[str, str], set[str]] = defaultdict(set)
+    applicable = set(installed)
+    for pin, expression, hashes in _lock_entries(lock.read_text(encoding="utf-8")):
+        if pin in applicable:
+            continue
+        marker = Marker(expression) if expression is not None else None
+        if marker is None or any(marker.evaluate(environment=env) for env in environments):
+            applicable.add(pin)
+        else:
+            excluded[pin].update(hashes)
+    return {pin: hashes for pin, hashes in excluded.items() if pin not in applicable}
+
+
+def _require_https(url: str) -> None:
+    if urlsplit(url).scheme != "https":
+        raise ValueError(f"expected an HTTPS URL: {url}")
+
+
+class _HTTPSRedirectHandler(request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _require_https(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def download_distribution(name: str, version: str, hashes: set[str], dest: Path) -> Path:
+    """Fetch an exact, hash-listed wheel or sdist via PyPI's JSON Simple API."""
+    from packaging.utils import (
+        InvalidSdistFilename, InvalidWheelFilename, parse_sdist_filename, parse_wheel_filename,
+    )
+    from packaging.version import Version
+
+    index_url = f"https://pypi.org/simple/{name}/"
+    opener = request.build_opener(_HTTPSRedirectHandler())
+    index_request = request.Request(
+        index_url, headers={"Accept": "application/vnd.pypi.simple.v1+json"},
+    )
+    with opener.open(index_request, timeout=30) as response:
+        files = json.load(response)["files"]
+
+    pinned_version = Version(version)
+    candidates = []
+    for entry in files:
+        if entry["hashes"].get("sha256") not in hashes:
+            continue
+        filename = entry["filename"]
+        wheel = filename.endswith(".whl")
+        try:
+            if wheel:
+                project, release, *_ = parse_wheel_filename(filename)
+            else:
+                project, release = parse_sdist_filename(filename)
+        except (InvalidWheelFilename, InvalidSdistFilename):
+            continue
+        if project == name and release == pinned_version:
+            candidates.append((wheel, filename, entry))
+
+    if not candidates:
+        raise ValueError("no file for this version matches the pinned hashes on PyPI")
+    wheel, filename, entry = min(
+        candidates, key=lambda item: (not item[0], bool(item[2].get("yanked")), item[1]),
+    )
+    url = urljoin(index_url, entry["url"])
+    _require_https(url)
+    suffix = ".whl" if wheel else ".zip" if filename.endswith(".zip") else ".tar.gz"
+    path = dest / ("distribution" + suffix)
+    with opener.open(request.Request(url), timeout=30) as response, path.open("wb") as handle:
+        shutil.copyfileobj(response, handle)
+    return path
+
+
+def describe_archive(path: Path) -> dict[str, Any]:
+    """Read a wheel's METADATA or an sdist's root PKG-INFO in place."""
+    wheel = path.suffix == ".whl"
+    if wheel:
+        metadata_path = re.compile(r"[^/]+\.dist-info/METADATA")
+    else:
+        metadata_path = re.compile(r"[^/]+/PKG-INFO")
+
+    def read_metadata(files: list[str], read: Any) -> dict[str, Any]:
+        matches = [f for f in files if metadata_path.fullmatch(f)]
+        if len(matches) != 1:
+            expected = "METADATA" if wheel else "PKG-INFO"
+            raise ValueError(f"archive must contain exactly one top-level {expected}")
+        meta = message_from_string(read(matches[0]).decode("utf-8"))
+        if not meta.get("Name") or not meta.get("Version"):
+            raise ValueError("archive metadata has no Name or Version")
+        if not wheel:
+            versions = meta.get_all("Metadata-Version", [])
+            dynamic = {field.strip().lower() for field in meta.get_all("Dynamic", [])}
+            license_fields = {"license", "license-expression", "license-file", "classifier"}
+            if (len(versions) != 1 or not re.fullmatch(r"[0-9]+\.[0-9]+", versions[0])
+                    or tuple(map(int, versions[0].split("."))) < (2, 2)
+                    or dynamic & license_fields):
+                raise ValueError("sdist license metadata is not reliable")
+            files = [f.partition("/")[2] for f in files]
+        package = _describe_python_metadata(meta, meta["Version"], files, sdist=not wheel)
+        package["distribution_type"] = "wheel" if wheel else "sdist"
+        return package
+
+    if wheel or path.suffix == ".zip":
+        with zipfile.ZipFile(path) as archive:
+            return read_metadata([f.filename for f in archive.infolist() if not f.is_dir()],
+                                 archive.read)
+    with tarfile.open(path) as archive:
+        members = [m.name for m in archive.getmembers() if m.isfile()]
+
+        def read_member(name: str) -> bytes:
+            with archive.extractfile(name) as handle:
+                return handle.read()
+
+        return read_metadata(members, read_member)
+
+
+def cmd_collect_distributions(args: argparse.Namespace) -> int:
+    try:
+        from packaging.markers import default_environment
+        from packaging.version import Version
+    except ImportError as exc:
+        raise SystemExit("collect-distributions requires packaging") from exc
+
+    lock = Path(args.lock)
+    lock_path = lock.resolve()
+    marker_keys = default_environment().keys()
+    installed: set[tuple[str, str]] = set()
+    environments = []
+    for path in Path(args.inputs).rglob("*.json"):
+        part = json.loads(path.read_text(encoding="utf-8"))
+        if (part["scope"] != args.scope or part["ecosystem"] != "pypi"
+                or part["platform"] == _ARCHIVE_PLATFORM or not part.get("lock")
+                or Path(part["lock"]).resolve() != lock_path):
+            continue
+        environment = part.get("marker_environment")
+        if (not isinstance(environment, dict) or environment.keys() != marker_keys
+                or any(not isinstance(value, str) for value in environment.values())):
+            raise SystemExit(f"{path}: installed collection needs a complete marker environment")
+        environments.append(environment)
+        installed.update((p["name"], p["version"]) for p in part["packages"])
+
+    if not environments:
+        raise SystemExit(f"{args.scope}: no installed collection matches {lock}")
+
+    packages = []
+    for (name, version), hashes in sorted(excluded_pins(lock, installed, environments).items()):
+        pin = f"{name}=={version}"
+        if not hashes:
+            raise SystemExit(f"{pin}: no SHA-256 hashes in {lock}")
+        with tempfile.TemporaryDirectory() as temp:
+            try:
+                archive = download_distribution(name, version, hashes, Path(temp))
+            except Exception as exc:
+                raise SystemExit(f"{pin}: distribution download failed: {exc}") from exc
+            try:
+                with archive.open("rb") as handle:
+                    digest = hashlib.file_digest(handle, "sha256").hexdigest()
+                if digest not in hashes:
+                    raise ValueError(f"SHA-256 hash mismatch: {digest} is not pinned in {lock}")
+                package = describe_archive(archive)
+                if package["name"] != name or Version(package["version"]) != Version(version):
+                    raise ValueError(f"archive metadata identifies {package['name']}=={package['version']}")
+            except Exception as exc:
+                raise SystemExit(f"{pin}: cannot read distribution: {exc}") from exc
+        package["version"] = version
+        packages.append(package)
+
+    _write_collection(args, "pypi", packages, platform_label=_ARCHIVE_PLATFORM)
     return 0
 
 
@@ -679,7 +907,8 @@ def cmd_collect_npm(args: argparse.Namespace) -> int:
     return 0
 
 
-def _write_collection(args: argparse.Namespace, ecosystem: str, packages: list[dict[str, Any]]) -> None:
+def _write_collection(args: argparse.Namespace, ecosystem: str, packages: list[dict[str, Any]],
+                      *, platform_label: str | None = None, environment: dict[str, str] | None = None) -> None:
     payload = {
         "scope": args.scope,
         "title": args.title,
@@ -687,10 +916,12 @@ def _write_collection(args: argparse.Namespace, ecosystem: str, packages: list[d
         "lock": getattr(args, "lock", None),
         "exclude_lock": getattr(args, "exclude_lock", None),
         "allow_empty": bool(getattr(args, "allow_empty", False)),
-        "platform": platform.system(),
+        "platform": platform_label or platform.system(),
         "python": platform.python_version(),
         "packages": packages,
     }
+    if environment is not None:
+        payload["marker_environment"] = environment
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, indent=1, sort_keys=True) + "\n", encoding="utf-8")
@@ -796,7 +1027,8 @@ def build_scopes(collections: list[dict[str, Any]], repo: Path, policy: Policy) 
             "lock": first.get("lock"),
             "pins": len(pins) if pins is not None else None,
             "pins_covered": covered,
-            "platforms": sorted({p["platform"] for p in parts}),
+            "platforms": sorted({p["platform"] for p in parts
+                                 if p["platform"] != _ARCHIVE_PLATFORM or p["packages"]}),
             "packages": packages,
             "problems": problems,
         })
@@ -822,7 +1054,7 @@ def render_markdown(scopes: list[dict[str, Any]], policy: Policy, problems: list
         "A package with no usable license statement fails the scan."
     )
     lines += ["", "## What was scanned", "",
-              "| Scope | Id | Packages | Lock pins scanned | Platforms | Result |",
+              "| Scope | Id | Packages | Lock pins scanned | Platforms or distribution | Result |",
               "|---|---|---:|---|---|---|"]
     for scope in scopes:
         pins = "not locked" if scope["pins"] is None else f"{scope['pins_covered']} of {scope['pins']}"
@@ -833,6 +1065,14 @@ def render_markdown(scopes: list[dict[str, Any]], policy: Policy, problems: list
 
     lines += ["", "## Needs attention", ""]
     lines += [f"- {p}" for p in problems] or ["Nothing: every package resolved to an allowed license."]
+
+    archives = [
+        f"- {p['name']} {p['version']} ({scope['scope']}): read from a pinned "
+        f"{p['distribution_type']} (not installed)."
+        for scope in scopes for p in scope["packages"] if "distribution_type" in p
+    ]
+    if archives:
+        lines += ["", "## Read from distributions", "", *archives]
 
     lines += ["", "## Licenses by scope", ""]
     for scope in scopes:
@@ -1030,6 +1270,13 @@ def build_parser() -> argparse.ArgumentParser:
     collect.add_argument("--allow-empty", action="store_true",
                          help="the scope may legitimately contain no packages")
     collect.set_defaults(func=cmd_collect)
+
+    distributions = sub.add_parser("collect-distributions",
+                                   help="read pinned archives for uncovered, marker-excluded pins")
+    scope_args(distributions)
+    distributions.add_argument("--lock", required=True, help="lock file that defines the scope")
+    distributions.add_argument("--inputs", required=True, help="directory of installed collections")
+    distributions.set_defaults(func=cmd_collect_distributions)
 
     npm = sub.add_parser("collect-npm", help="record license metadata of a node_modules tree")
     scope_args(npm)
