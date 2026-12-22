@@ -20,6 +20,13 @@ class ProviderSpec:
     api_key_env: str
     rate_limit_name: str
     requires_explicit_model: bool
+    keyless_setup: str = ""
+    keyless_reauth: str = ""
+
+    def credential_error(self, *, reauthenticate: bool = False) -> str:
+        guidance = self.keyless_reauth if reauthenticate else self.keyless_setup
+        problem = "credentials unavailable" if reauthenticate else "credentials are not configured"
+        return f"{self.display_name} {problem}. Set {self.api_key_env}, or {guidance}."
 
 
 _PROVIDER_SPECS: dict[str, ProviderSpec] = {
@@ -29,6 +36,12 @@ _PROVIDER_SPECS: dict[str, ProviderSpec] = {
         api_key_env="ANTHROPIC_API_KEY",
         rate_limit_name="anthropic",
         requires_explicit_model=False,
+        keyless_setup=(
+            "sign in with `ant auth login`, set ANTHROPIC_AUTH_TOKEN, or configure "
+            "ANTHROPIC_FEDERATION_RULE_ID, ANTHROPIC_ORGANIZATION_ID, and "
+            "ANTHROPIC_IDENTITY_TOKEN_FILE (or ANTHROPIC_IDENTITY_TOKEN)"
+        ),
+        keyless_reauth="sign in again with `ant auth login` or renew your Anthropic token",
     ),
     "openai": ProviderSpec(
         name="openai",
@@ -36,6 +49,12 @@ _PROVIDER_SPECS: dict[str, ProviderSpec] = {
         api_key_env="OPENAI_API_KEY",
         rate_limit_name="openai",
         requires_explicit_model=True,
+        keyless_setup=(
+            "configure workload identity federation for a workload that keeps a fresh identity JWT in a file and set "
+            "OSOJI_OPENAI_IDENTITY_PROVIDER_ID, OSOJI_OPENAI_SERVICE_ACCOUNT_ID, and "
+            "OSOJI_OPENAI_SUBJECT_TOKEN_FILE (a file containing the workload's JWT)"
+        ),
+        keyless_reauth="refresh the workload identity JWT in OSOJI_OPENAI_SUBJECT_TOKEN_FILE",
     ),
     "google": ProviderSpec(
         name="google",
@@ -43,6 +62,12 @@ _PROVIDER_SPECS: dict[str, ProviderSpec] = {
         api_key_env="GEMINI_API_KEY",
         rate_limit_name="google",
         requires_explicit_model=False,
+        keyless_setup=(
+            "sign in with `gcloud auth application-default login` and set "
+            "GOOGLE_GENAI_USE_VERTEXAI=true and GOOGLE_CLOUD_PROJECT "
+            "(GOOGLE_CLOUD_LOCATION defaults to global)"
+        ),
+        keyless_reauth="sign in again with `gcloud auth application-default login`",
     ),
     "openrouter": ProviderSpec(
         name="openrouter",

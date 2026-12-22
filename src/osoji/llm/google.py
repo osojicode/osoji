@@ -6,9 +6,12 @@ import os
 from typing import Any
 
 from google import genai
+from google.auth.exceptions import DefaultCredentialsError, RefreshError
+from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 
 from ._provider_base import DirectProvider, _ParsedResponse
+from .errors import keyless_auth_error
 from .registry import get_provider_spec
 from .types import (
     CompletionOptions,
@@ -33,6 +36,20 @@ _FINISH_REASON_MAP: dict[str, str] = {
 }
 
 
+def google_vertex_flag() -> tuple[str, bool]:
+    name = "GOOGLE_GENAI_USE_ENTERPRISE"
+    if name not in os.environ:
+        name = "GOOGLE_GENAI_USE_VERTEXAI"
+    return name, os.environ.get(name, "").lower() in {"true", "1"}
+
+
+def google_vertex_settings() -> tuple[str, str] | None:
+    project = os.environ.get("GOOGLE_CLOUD_PROJECT")
+    if google_vertex_flag()[1] and project:
+        return project, os.environ.get("GOOGLE_CLOUD_LOCATION") or "global"
+    return None
+
+
 class GoogleProvider(DirectProvider):
     """Google Gemini provider using the google-genai SDK."""
 
@@ -40,12 +57,16 @@ class GoogleProvider(DirectProvider):
         super().__init__()
         spec = get_provider_spec("google")
         api_key = os.environ.get(spec.api_key_env)
-        if not api_key:
-            raise RuntimeError(
-                f"{spec.api_key_env} environment variable is not set. "
-                f"Please set it to your {spec.display_name} API key."
-            )
-        self._genai_client = genai.Client(api_key=api_key)
+        self._keyless = not api_key
+        if api_key:
+            self._genai_client = genai.Client(api_key=api_key)
+        else:
+            settings = google_vertex_settings()
+            if settings is None:
+                raise RuntimeError(spec.credential_error())
+            project, location = settings
+            # With an explicit project the SDK defers ADC discovery to the request.
+            self._genai_client = genai.Client(vertexai=True, project=project, location=location)
 
     @property
     def name(self) -> str:
@@ -58,11 +79,19 @@ class GoogleProvider(DirectProvider):
         raw_messages = kwargs.pop("messages", [])
         config = kwargs.pop("config", None)
         contents = self._raw_messages_to_contents(raw_messages)
-        return await self._genai_client.aio.models.generate_content(
-            model=model,
-            contents=contents,
-            config=config,
-        )
+        try:
+            return await self._genai_client.aio.models.generate_content(
+                model=model,
+                contents=contents,
+                config=config,
+            )
+        except (DefaultCredentialsError, RefreshError, genai_errors.ClientError) as exc:
+            if self._keyless and (
+                isinstance(exc, (DefaultCredentialsError, RefreshError))
+                or exc.code == 401
+            ):
+                raise keyless_auth_error(self.name, exc) from None
+            raise
 
     def _build_request_kwargs(
         self,
@@ -240,4 +269,7 @@ class GoogleProvider(DirectProvider):
         )
 
     async def close(self) -> None:
-        pass  # google-genai Client has no explicit async close
+        try:
+            await self._genai_client.aio.aclose()
+        finally:
+            self._genai_client.close()

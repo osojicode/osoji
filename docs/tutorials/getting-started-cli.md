@@ -23,17 +23,20 @@ Before you begin, make sure you have:
   you do not have one handy, clone an open-source repository with 10-30 source
   files.
 
-- **An LLM API key** from a supported provider, or an installed and signed-in subscription CLI:
-  - Anthropic (`ANTHROPIC_API_KEY`)
-  - OpenAI (`OPENAI_API_KEY`)
-  - Google Gemini (`GEMINI_API_KEY`)
-  - OpenRouter (`OPENROUTER_API_KEY`)
+- **LLM provider credentials**:
+  - Anthropic uses `ANTHROPIC_API_KEY` or the credentials from `ant auth login`. The SDK also accepts `ANTHROPIC_AUTH_TOKEN` and workload identity federation.
+  - OpenAI uses `OPENAI_API_KEY` or workload identity federation for a workload that keeps a fresh identity JWT in a file.
+  - Google uses `GEMINI_API_KEY` or Vertex AI Application Default Credentials. Run `gcloud auth application-default login` and set `GOOGLE_GENAI_USE_VERTEXAI=true`, `GOOGLE_CLOUD_PROJECT`, and `GOOGLE_CLOUD_LOCATION` (defaults to `global`).
+  - OpenRouter uses `OPENROUTER_API_KEY`.
+  - Claude Code and Codex use their installed, signed-in subscription CLIs.
 
-For an API provider, export its key in your shell before continuing:
+If you choose an API key, export it in your shell before continuing:
 
 ```bash
 export ANTHROPIC_API_KEY=your-api-key-here
 ```
+
+Remove any API key loaded from `.env` or set in your shell to use the keyless route. For the workload identity settings, see [the provider setup](../explanatory/llm-provider-abstraction.md#api-provider-credentials).
 
 ---
 

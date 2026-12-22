@@ -4,6 +4,8 @@ import tomllib
 from pathlib import Path
 from unittest.mock import patch, call
 
+import pytest
+
 from osoji.init import (
     _serialize_toml,
     merge_dotenv,
@@ -258,6 +260,27 @@ class TestMergeProviderToml:
 
 
 class TestRunInit:
+    @pytest.mark.parametrize(("provider", "api_key_env", "setup"), [
+        ("anthropic", "ANTHROPIC_API_KEY", "ant auth login"),
+        ("google", "GEMINI_API_KEY", "gcloud auth application-default login"),
+        ("openai", "OPENAI_API_KEY", "OSOJI_OPENAI_SUBJECT_TOKEN_FILE"),
+    ])
+    @pytest.mark.parametrize("confirm_key", [False, True])
+    def test_interactive_keyless_setup(self, tmp_path, capsys, provider, api_key_env, setup, confirm_key):
+        prompts = [1, 1, "myproject"] if provider == "anthropic" else [1, "myproject"]
+        if confirm_key:
+            prompts.insert(-1, "")
+        with (
+            patch("click.prompt", side_effect=prompts),
+            patch("click.confirm", side_effect=[True, True, True, True, confirm_key, False]),
+        ):
+            run_init(root=tmp_path, interactive=True, provider=provider)
+        output = capsys.readouterr().out
+        assert setup in output
+        assert "sign in again" not in output
+        env_path = tmp_path / ".env"
+        assert not env_path.exists() or api_key_env not in env_path.read_text()
+
     def test_non_interactive_creates_all_files(self, tmp_path):
         """Non-interactive mode creates files with commented-out placeholders."""
         run_init(root=tmp_path, interactive=False, provider="anthropic")

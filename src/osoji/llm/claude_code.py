@@ -110,7 +110,9 @@ class ClaudeCodeProvider(CLIProvider):
     ) -> dict[str, Any]:
         exit_code, stdout_text, stderr_text = await run_cli(
             args, prompt, self._neutral_cwd(), cli_timeout(), "Claude Code",
-            api_keys={"ANTHROPIC_API_KEY"},
+            # Claude Code can be signed in through these; the API key is
+            # still dropped so a call uses the subscription.
+            keep_env={"ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"},
         )
         if exit_code != 0:
             # Claude Code with --output-format json may put error info in

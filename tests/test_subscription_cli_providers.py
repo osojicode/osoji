@@ -1,5 +1,6 @@
 """Offline protocol and isolation tests for subscription CLI providers."""
 
+import asyncio
 import json
 from unittest.mock import AsyncMock
 import os
@@ -407,3 +408,47 @@ async def test_windows_native_executable_accepts_metacharacters(cli, monkeypatch
     )
     assert result.content == "stream answer"
     assert "model&variant" in run.await_args.args[0]
+
+
+def test_cli_child_environment_drops_every_credential_variable(monkeypatch):
+    from osoji.llm import _cli_base
+
+    secrets = [
+        "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY",
+        "OPENROUTER_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_IDENTITY_TOKEN",
+        "ANTHROPIC_IDENTITY_TOKEN_FILE", "GOOGLE_APPLICATION_CREDENTIALS",
+        "OSOJI_OPENAI_SUBJECT_TOKEN_FILE", "OSOJI_TOKEN",
+    ]
+    for name in secrets:
+        monkeypatch.setenv(name, "secret-value")
+    monkeypatch.setenv("OSOJI_UNRELATED_SETTING", "kept")
+    captured = {}
+
+    async def fake_exec(*args, **kwargs):
+        captured.update(kwargs["env"])
+        raise OSError("stop before launch")
+
+    monkeypatch.setattr(_cli_base.asyncio, "create_subprocess_exec", fake_exec)
+    with pytest.raises(OSError):
+        asyncio.run(_cli_base.run_cli(["cli"], "prompt", ".", 5, "CLI"))
+    assert not [name for name in secrets if name in captured]
+    assert "secret-value" not in captured.values()
+    assert captured["OSOJI_UNRELATED_SETTING"] == "kept"
+
+
+def test_cli_child_environment_drops_credentials_by_what_they_denote(monkeypatch):
+    from osoji.llm._cli_base import child_environment
+
+    dropped = ["CODEX_API_KEY", "GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "SOME_VENDOR_APIKEY",
+               "DB_PASSWORD", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "NPM_TOKEN_FILE"]
+    kept = ["PATH", "TOKENIZERS_PARALLELISM", "CODEX_HOME", "OSOJI_CODEX_PATH", "KEYBOARD_LAYOUT"]
+    for name in dropped:
+        monkeypatch.setenv(name, "secret-value")
+    for name in kept:
+        monkeypatch.setenv(name, "plain")
+    env = {key.upper() for key in child_environment()}
+    assert not [name for name in dropped if name in env]
+    assert all(name in env for name in kept)
+    claude_env = {key.upper() for key in child_environment({"ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"})}
+    assert {"ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"} <= claude_env
+    assert "GH_TOKEN" not in claude_env and "CODEX_API_KEY" not in claude_env
