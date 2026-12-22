@@ -38,8 +38,14 @@ logger = logging.getLogger(__name__)
 
 _MAX_TOOL_VALIDATION_ATTEMPTS = 3
 _DEFAULT_LLM_TIMEOUT = 1200
+# Credentials a subscription CLI must not inherit: API keys (so a call cannot
+# bill a key), and tokens or credential files for any vendor or for osoji
+# itself (so they are not handed to another program).
 API_KEYS = frozenset({
     "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY",
+    "OPENROUTER_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_IDENTITY_TOKEN",
+    "ANTHROPIC_IDENTITY_TOKEN_FILE", "GOOGLE_APPLICATION_CREDENTIALS",
+    "OSOJI_OPENAI_SUBJECT_TOKEN_FILE", "OSOJI_TOKEN",
 })
 
 
