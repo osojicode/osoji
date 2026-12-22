@@ -60,6 +60,10 @@ or whose metadata names no specific license, fails the scan, and the
 merge. Adding a license to the allow list is the project owner's decision;
 recording what a license file says for a package with vague metadata
 (`[overrides]`) is not.
+When a pin's marker is false in every recorded environment for its lock,
+the scan uses PyPI's JSON Simple API to find a distribution, verifies it
+against the SHA-256 hashes in the lock, and reads its license metadata
+without installing it.
 
 See `SUPPLY-CHAIN-SECURITY.md` for the full governance model and threat model.
 

@@ -64,6 +64,14 @@ Three lock files enforce hash-pinned reproducibility across the CI lifecycle:
 | Dependabot (pip + github-actions) | Automated update PRs for security patches | Weekly, creates PRs automatically |
 | License scan | Keeps every dependency, direct and transitive, under a license on the allow list in `.github/license-policy.toml` | Required status check (`license-scan`): the `License Scan` workflow runs on every pull request, on every push to `main` and weekly. It installs each lock file, reads the license each package declares, and fails on a license that is not allowed, a package with no usable license statement, or a lock pin that was not scanned. Also covers the optional extras and the TypeScript plugin's npm packages, which are not locked. GitHub's dependency review action runs beside it on pull requests as a second opinion |
 
+When a Python pin's marker is false in every recorded environment for its
+lock, the license scan selects a file from PyPI's JSON Simple API and
+verifies its bytes against the SHA-256 hashes in the lock before reading
+metadata. It prefers a wheel, and accepts source distribution license
+metadata only when the metadata version is at least 2.2 and no license
+field is marked dynamic. The report identifies the archive type. The scan
+reads archives without installing or executing them.
+
 ### Build and publish integrity
 
 | Control | Purpose | Enforcement |

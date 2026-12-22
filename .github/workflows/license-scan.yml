@@ -5,10 +5,10 @@ name: License Scan
 #
 # Two jobs do different work:
 #
-# - `license-scan` checks the license every installed package declares,
-#   using what the `collect` jobs gather by installing each committed lock
-#   file. It covers the whole dependency set, direct and transitive, on
-#   every run, and it is the check that enforces the policy: it is a
+# - `license-scan` checks the license every package declares, using what
+#   the `collect` jobs gather and reading pinned archives for any remaining
+#   marker-excluded pins. It covers the whole dependency set, direct and
+#   transitive, on every run and enforces the policy. It is a
 #   required status check on `main`, so a pull request cannot merge while it
 #   fails.
 # - `dependency-review` runs GitHub's dependency review action on pull
@@ -41,8 +41,7 @@ jobs:
       fail-fast: false
       matrix:
         # The lock files are universal: some pins install only on Windows.
-        # Linux and Windows together install every pin; the `license-scan`
-        # job fails if any pin was installed on neither.
+        # The report job checks for pins that neither platform collected.
         os: [ubuntu-latest, windows-latest]
     defaults:
       run:
@@ -143,6 +142,19 @@ jobs:
         with:
           pattern: license-collect-*
           path: .scan/in
+      - run: pip install --require-hashes -r requirements-tools.lock
+      - name: Read pinned distributions for marker-excluded packages
+        run: |
+          set -euo pipefail
+          scan_distributions() {
+            test -f ".scan/in/license-collect-ubuntu-latest/$1-Linux.json"
+            test -f ".scan/in/license-collect-windows-latest/$1-Windows.json"
+            python scripts/license_scan.py collect-distributions --scope "$1" --lock "$2" \
+              --title "$3" --inputs .scan/in --out ".scan/in/$1-distributions.json"
+          }
+          scan_distributions runtime requirements.lock "Runtime: what users install (requirements.lock)"
+          scan_distributions dev requirements-dev.lock "Development and test (requirements-dev.lock)"
+          scan_distributions tools requirements-tools.lock "CI tooling (requirements-tools.lock)"
       # The policy file is part of the change under review. Fetch the base
       # branch's copy so the report can say what a pull request changes in it.
       - name: Fetch the base branch's policy
@@ -153,8 +165,8 @@ jobs:
           git fetch --quiet --no-tags --depth=1 origin "$BASE_REF"
           git show FETCH_HEAD:.github/license-policy.toml > .scan/base-policy.toml 2>/dev/null || : > .scan/base-policy.toml
       # Fails on a license that is not on the allow list, on a package whose
-      # license cannot be determined, on a lock pin that no platform
-      # installed, and on a scope that produced no results. The report is
+      # license cannot be determined, on a lock pin that was never read,
+      # and on a scope that produced no results. The report is
       # written to the run summary either way.
       - name: Check every package against the license policy
         env:
