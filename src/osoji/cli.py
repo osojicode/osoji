@@ -119,7 +119,7 @@ def init(path: Path, non_interactive: bool, provider: str) -> None:
     """Set up osoji for this project.
 
     Creates or updates .gitignore, .env, and .osoji.toml with sensible
-    defaults. Prompts for API keys and project config interactively.
+    defaults. Prompts for provider credentials and project config interactively.
 
     \b
     Examples:
@@ -870,7 +870,7 @@ def config_show(ctx: click.Context, path: Path) -> None:
 
     state = _cli_state(ctx)
     config = _build_llm_config(path, verbose=state.verbose, quiet=state.quiet)
-    click.echo(config.format_resolution_banner())
+    click.echo(config.format_resolution_banner(always_show_credentials=True))
 
 
 @main.group()

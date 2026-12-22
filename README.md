@@ -132,6 +132,7 @@ large = "gpt-5.4"
 ```
 
 Supported provider credentials: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`
+Anthropic, OpenAI, and Google also support [keyless API access](#how-each-providers-models-can-be-reached).
 
 Config precedence (highest to lowest):
 
@@ -184,9 +185,9 @@ This table is a best-effort reading of each provider's published terms as of Dec
 
 | Provider | API route | Subscription CLI route | What shapes it |
 |---|---|---|---|
-| Anthropic | `anthropic`: API key in `ANTHROPIC_API_KEY`. Anthropic also offers a browser sign-in for API use (`ant auth login`); osoji does not support it yet. | `claude-code`: runs your installed Claude Code CLI under your own sign-in. Supported. | Anthropic documents a non-interactive mode for Claude Code ([headless mode](https://code.claude.com/docs/en/headless)). How non-interactive use counts against a plan is set by Anthropic and has changed over time; see [legal and compliance](https://code.claude.com/docs/en/legal-and-compliance). |
-| OpenAI | `openai`: API key in `OPENAI_API_KEY`. OpenAI offers no browser sign-in for API use; its keyless route is [workload identity federation](https://developers.openai.com/api/docs/guides/workload-identity-federation) for CI and cloud workloads, which osoji does not support yet. | `codex`: runs your installed Codex CLI (`codex exec`) under your own ChatGPT sign-in. Supported. | OpenAI documents `codex exec` for scripts and CI ([non-interactive mode](https://developers.openai.com/codex/noninteractive)) and recommends API keys for automation. The [Terms of Use](https://openai.com/policies/terms-of-use/) and [Usage Policies](https://openai.com/policies/usage-policies/) apply; plan limits apply, and on some plans conversations may be used to improve models unless you turn that off. |
-| Google | `google`: API key in `GEMINI_API_KEY`. Google also offers sign-in through Vertex AI (`gcloud auth application-default login` with a Google Cloud project); osoji does not support it yet. | Antigravity CLI: **not offered.** An adapter exists and is held back. | Google's [Antigravity terms](https://antigravity.google/terms) (section 6) allow running the unmodified CLI headless but prohibit "repurposing the Antigravity harness to act as a raw model proxy for an external agent loop or inference backend". Whether osoji's use falls under that wording is not settled, so the route stays off. |
+| Anthropic | `anthropic`: API key in `ANTHROPIC_API_KEY`, browser sign-in via `ant auth login`, or a token in `ANTHROPIC_AUTH_TOKEN`. The SDK also supports workload identity federation. | `claude-code`: runs your installed Claude Code CLI under your own sign-in. Supported. | Anthropic documents a non-interactive mode for Claude Code ([headless mode](https://code.claude.com/docs/en/headless)). How non-interactive use counts against a plan is set by Anthropic and has changed over time; see [legal and compliance](https://code.claude.com/docs/en/legal-and-compliance). |
+| OpenAI | `openai`: API key in `OPENAI_API_KEY` or [workload identity federation](https://developers.openai.com/api/docs/guides/workload-identity-federation) for a workload that keeps a fresh identity JWT in a file. API access has no laptop browser sign-in. | `codex`: runs your installed Codex CLI (`codex exec`) under your own ChatGPT sign-in. Supported. | OpenAI documents `codex exec` for scripts and CI ([non-interactive mode](https://developers.openai.com/codex/noninteractive)) and recommends API keys for automation. The [Terms of Use](https://openai.com/policies/terms-of-use/) and [Usage Policies](https://openai.com/policies/usage-policies/) apply; plan limits apply, and on some plans conversations may be used to improve models unless you turn that off. |
+| Google | `google`: API key in `GEMINI_API_KEY` or Application Default Credentials through Vertex AI. Use a Google Cloud project with Vertex AI enabled and run `gcloud auth application-default login`. | Antigravity CLI: **not offered.** An adapter exists and is held back. | Google's [Antigravity terms](https://antigravity.google/terms) (section 6) allow running the unmodified CLI headless but prohibit "repurposing the Antigravity harness to act as a raw model proxy for an external agent loop or inference backend". Whether osoji's use falls under that wording is not settled, so the route stays off. |
 | OpenRouter | `openrouter`: API key in `OPENROUTER_API_KEY`, through the same adapter as OpenAI with a different address. | None. OpenRouter has no subscription CLI. | OpenRouter is an API service; its own [terms](https://openrouter.ai/terms) and those of the model you choose apply. |
 
 The subscription CLI routes send single prompts to the vendor's own unmodified command-line tool with its tools switched off, in an empty temporary directory. osoji never reads or stores the tool's sign-in. Usage counts against your subscription's limits, and each vendor's terms for that tool apply to you.
@@ -194,7 +195,7 @@ The subscription CLI routes send single prompts to the vendor's own unmodified c
 ## Requirements
 
 - Python 3.11+
-- An LLM API key or a signed-in subscription CLI
+- Credentials for a supported LLM provider
 
 ## Links
 

@@ -2,12 +2,25 @@
 
 import asyncio
 import json
-from unittest.mock import AsyncMock, MagicMock
+import os
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import anthropic
+import httpx
+import httpx2
+import openai
 import pytest
+from anthropic.lib.credentials import WorkloadIdentityError
+from click.testing import CliRunner
+from google.auth.exceptions import DefaultCredentialsError, RefreshError
+from google.genai.errors import ClientError, ServerError
+from openai import OAuthError
 
+from osoji.cli import main
 from osoji.config import Config
 from osoji.llm.anthropic import AnthropicProvider
+from osoji.llm.errors import ProviderCircuitBreaker, classify_permanent_error
 from osoji.llm.factory import create_provider
 from osoji.llm.google import GoogleProvider
 from osoji.llm.logging import LoggingProvider
@@ -27,6 +40,7 @@ from osoji.llm.types import (
     CompletionOptions,
     Message,
     MessageRole,
+    ProviderPermanentError,
     RequiredToolCallError,
     ToolDefinition,
 )
@@ -38,6 +52,306 @@ SIMPLE_SCHEMA = {
     },
     "required": ["value"],
 }
+
+_CREDENTIAL_CASES = [
+    ("anthropic", "osoji.llm.anthropic.anthropic.AsyncAnthropic", "ant auth login"),
+    ("google", "osoji.llm.google.genai.Client", "gcloud auth application-default login"),
+    ("openai", "osoji.llm.openai.openai.AsyncOpenAI", "OSOJI_OPENAI_SUBJECT_TOKEN_FILE"),
+]
+
+_EXPIRED_OPENAI_IDENTITY = OAuthError(
+    response=httpx2.Response(
+        400,
+        request=httpx2.Request("POST", "https://example.invalid/token"),
+    ),
+    body={"error": "invalid_grant", "error_description": "expired subject token"},
+)
+
+
+@pytest.fixture
+def credential_settings(monkeypatch, tmp_path):
+    token_file = tmp_path / "subject.jwt"
+    token_file.touch()
+    settings = {
+        "anthropic": {"ANTHROPIC_AUTH_TOKEN": "test-auth-token"},
+        "google": {
+            "GOOGLE_GENAI_USE_VERTEXAI": "true",
+            "GOOGLE_CLOUD_PROJECT": "test-project",
+            "GOOGLE_CLOUD_LOCATION": "global",
+        },
+        "openai": {
+            "OSOJI_OPENAI_IDENTITY_PROVIDER_ID": "test-identity-provider",
+            "OSOJI_OPENAI_SERVICE_ACCOUNT_ID": "test-service-account",
+            "OSOJI_OPENAI_SUBJECT_TOKEN_FILE": str(token_file),
+        },
+    }
+    for provider, values in settings.items():
+        monkeypatch.delenv(get_provider_spec(provider).api_key_env, raising=False)
+        for name in values:
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("GOOGLE_GENAI_USE_ENTERPRISE", raising=False)
+    return settings
+
+
+@pytest.mark.parametrize(("provider", "target", "guidance"), _CREDENTIAL_CASES)
+@pytest.mark.parametrize("mode", ["key", "keyless", "missing", "both"])
+def test_provider_credential_modes(provider, target, guidance, mode, credential_settings, monkeypatch):
+    key_env = get_provider_spec(provider).api_key_env
+    if mode in {"key", "both"}:
+        monkeypatch.setenv(key_env, "test-key")
+    if mode in {"keyless", "both"}:
+        for name, value in credential_settings[provider].items():
+            monkeypatch.setenv(name, value)
+
+    if provider == "google" and mode == "both":
+        client = create_provider(provider)
+        try:
+            assert client._genai_client._api_client.vertexai
+            assert client._genai_client._api_client.project is None
+        finally:
+            asyncio.run(client.close())
+        return
+
+    with patch(target) as sdk:
+        sdk.return_value.credentials = None
+        sdk.return_value.auth_token = "test-auth-token" if provider == "anthropic" and mode == "keyless" else None
+        if mode == "missing":
+            with pytest.raises(RuntimeError) as error:
+                create_provider(provider)
+            assert key_env in str(error.value)
+            assert guidance in str(error.value)
+            assert "sign in again" not in str(error.value)
+            if provider == "anthropic":
+                sdk.assert_called_once_with()
+                sdk.return_value.messages.create.assert_not_called()
+            else:
+                sdk.assert_not_called()
+            return
+
+        create_provider(provider)
+        if mode in {"key", "both"}:
+            sdk.assert_called_once_with(api_key="test-key")
+        elif provider == "anthropic":
+            sdk.assert_called_once_with()
+        elif provider == "google":
+            sdk.assert_called_once_with(vertexai=True, project="test-project", location="global")
+        else:
+            identity = sdk.call_args.kwargs["workload_identity"]
+            assert sdk.call_args.args == ()
+            assert set(sdk.call_args.kwargs) == {"workload_identity"}
+            assert identity["identity_provider_id"] == "test-identity-provider"
+            assert identity["service_account_id"] == "test-service-account"
+            assert identity["provider"]["token_type"] == "jwt"
+            get_token = identity["provider"]["get_token"]
+            token_file = Path(credential_settings["openai"]["OSOJI_OPENAI_SUBJECT_TOKEN_FILE"])
+            for token in ["first.jwt", "rotated.jwt"]:
+                token_file.write_text(f"{token}\n", encoding="utf-8")
+                assert get_token() == token
+            token_file.unlink()
+            with pytest.raises(openai.OpenAIError):
+                get_token()
+
+
+@pytest.mark.parametrize(("provider", "_target", "_guidance"), _CREDENTIAL_CASES)
+@pytest.mark.parametrize("mode", ["key", "keyless", "missing", "both"])
+def test_credentials_notice(provider, _target, _guidance, mode, credential_settings, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OSOJI_PROVIDER", provider)
+    monkeypatch.setenv("OSOJI_MODEL", "test-model")
+    if mode in {"key", "both"}:
+        key_env = get_provider_spec(provider).api_key_env
+        monkeypatch.setenv(key_env, "test-key")
+        expected = f"using the API key from {key_env}"
+    elif mode == "keyless":
+        expected = "keyless settings found"
+    else:
+        expected = "no credentials configured"
+    if mode in {"keyless", "both"}:
+        for name, value in credential_settings[provider].items():
+            monkeypatch.setenv(name, value)
+
+    runner = CliRunner()
+    for args in (["config", "show"], ["--quiet", "config", "show"]):
+        result = runner.invoke(main, args)
+        assert result.exit_code == 0, result.output
+        assert result.output.count("Credentials:") == 1
+        assert expected in result.output
+        assert "test-key" not in result.output
+        assert "test-auth-token" not in result.output
+        if provider == "google" and mode == "both":
+            assert "Vertex AI express mode" in result.output
+            assert "AI Studio" in result.output
+            assert "unset GOOGLE_GENAI_USE_VERTEXAI" in result.output
+
+    result = runner.invoke(main, ["shadow", "--dry-run", "--no-gitignore"])
+    assert result.exit_code == 0, result.output
+    assert result.stderr.count("Credentials:") == (1 if mode == "both" else 0)
+
+
+@pytest.mark.parametrize("enterprise,vertex,enabled", [
+    (None, "true", True), ("true", "false", True), ("false", "true", False),
+])
+def test_google_vertex_settings(enterprise, vertex, enabled, credential_settings, monkeypatch):
+    if enterprise is not None:
+        monkeypatch.setenv("GOOGLE_GENAI_USE_ENTERPRISE", enterprise)
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", vertex)
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "test-project")
+    with patch("osoji.llm.google.genai.Client") as sdk:
+        if enabled:
+            GoogleProvider()
+            sdk.assert_called_once_with(vertexai=True, project="test-project", location="global")
+        else:
+            with pytest.raises(RuntimeError, match="GOOGLE_GENAI_USE_VERTEXAI"):
+                GoogleProvider()
+            sdk.assert_not_called()
+
+
+@pytest.mark.parametrize(("provider", "target", "guidance", "failure", "vendor_message"), [
+    (*_CREDENTIAL_CASES[0], WorkloadIdentityError("expired login", status_code=400), None),
+    (*_CREDENTIAL_CASES[1], RefreshError("expired ADC"), None),
+    (*_CREDENTIAL_CASES[1], DefaultCredentialsError("no ADC"), None),
+    (*_CREDENTIAL_CASES[2], _EXPIRED_OPENAI_IDENTITY, None),
+    (*_CREDENTIAL_CASES[2], openai.OpenAIError("missing subject-token file"), None),
+    (*_CREDENTIAL_CASES[0], anthropic.CredentialsError("expired credentials"), None),
+    (*_CREDENTIAL_CASES[0], anthropic.AuthenticationError(
+        "Expired token",
+        response=httpx.Response(401, request=httpx.Request("POST", "https://example.invalid")),
+        body=None,
+    ), None),
+    (*_CREDENTIAL_CASES[1], ClientError(401, {"error": {"status": "UNAUTHENTICATED"}}), None),
+    (*_CREDENTIAL_CASES[2], openai.AuthenticationError(
+        "Expired token",
+        response=httpx2.Response(401, request=httpx2.Request("POST", "https://example.invalid")),
+        body=None,
+    ), None),
+    (*_CREDENTIAL_CASES[0], anthropic.PermissionDeniedError(
+        "Your organization does not have access to model claude-x",
+        response=httpx.Response(403, request=httpx.Request("POST", "https://example.invalid")),
+        body=None,
+    ), "Your organization does not have access to model claude-x"),
+    (*_CREDENTIAL_CASES[1], ClientError(
+        403, {"error": {"status": "PERMISSION_DENIED", "message": "Vertex AI API is not enabled"}},
+    ), "Vertex AI API is not enabled"),
+    (*_CREDENTIAL_CASES[2], openai.PermissionDeniedError(
+        "Project does not have access to this model",
+        response=httpx2.Response(403, request=httpx2.Request("POST", "https://example.invalid")),
+        body=None,
+    ), "Project does not have access to this model"),
+])
+def test_keyless_permanent_failure_trips_circuit_breaker(
+    provider, target, guidance, failure, vendor_message, credential_settings, monkeypatch, tmp_path,
+):
+    for name, value in credential_settings[provider].items():
+        monkeypatch.setenv(name, value)
+    config = Config(root_path=tmp_path, provider=provider, model="test-model")
+    config.provider_circuit_breaker = ProviderCircuitBreaker()
+    request = AsyncMock(side_effect=failure)
+    with patch(target) as sdk:
+        sdk.return_value.messages.create = request
+        sdk.return_value.chat.completions.create = request
+        sdk.return_value.aio.models.generate_content = request
+        runtime, _ = create_runtime(config)
+        for _ in range(2):
+            with pytest.raises(ProviderPermanentError) as error:
+                asyncio.run(runtime.complete(
+                    [Message(role=MessageRole.USER, content="Hello")],
+                    None,
+                    CompletionOptions(model="test-model", max_tokens=32, estimated_input_tokens=5),
+                ))
+            assert error.value.reason == "auth"
+            if vendor_message:
+                assert error.value.status_code == 403
+                assert vendor_message in str(error.value)
+                assert guidance not in str(error.value)
+            else:
+                assert guidance in str(error.value)
+                assert "credentials unavailable" in str(error.value)
+        request.assert_awaited_once()
+        assert config.provider_circuit_breaker.tripped
+
+
+def test_google_sdk_unauthenticated_is_permanent():
+    failure = ClientError(401, {"error": {"status": "UNAUTHENTICATED"}}, None)
+    permanent = classify_permanent_error(failure)
+    assert permanent is not None
+    assert permanent.reason == "auth"
+    assert permanent.status_code == 401
+
+
+def test_openrouter_requires_its_own_key(credential_settings, monkeypatch):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    for name, value in credential_settings["openai"].items():
+        monkeypatch.setenv(name, value)
+    with patch("osoji.llm.openrouter.openai.AsyncOpenAI") as sdk:
+        with pytest.raises(RuntimeError, match="OPENROUTER_API_KEY"):
+            create_provider("openrouter")
+        sdk.assert_not_called()
+
+
+def test_anthropic_expired_profile_during_token_count_stops_before_completion(monkeypatch, tmp_path):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    config = Config(root_path=tmp_path, provider="anthropic")
+    config.provider_circuit_breaker = ProviderCircuitBreaker()
+    with patch("osoji.llm.anthropic.anthropic.AsyncAnthropic") as sdk:
+        sdk.return_value.messages.count_tokens = AsyncMock(
+            side_effect=WorkloadIdentityError("expired login", status_code=400),
+        )
+        runtime, _ = create_runtime(config)
+        with pytest.raises(ProviderPermanentError, match="ant auth login"):
+            asyncio.run(runtime.complete(
+                [Message(role=MessageRole.USER, content="Hello")],
+                None,
+                CompletionOptions(model="test-model", max_tokens=32),
+            ))
+        sdk.return_value.messages.create.assert_not_called()
+        assert config.provider_circuit_breaker.tripped
+
+
+def test_standalone_shadow_continues_after_key_failure(credential_settings, monkeypatch, tmp_path):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "first.py").write_text("first = 1\n", encoding="utf-8")
+    (tmp_path / "second.py").write_text("second = 2\n", encoding="utf-8")
+    with (
+        patch("osoji.llm.google.genai.Client") as sdk,
+        patch("osoji.shadow._run_plugin_extraction", return_value={}),
+        patch("osoji.shadow.MAX_PENDING_TASKS", 1),
+    ):
+        request = AsyncMock(side_effect=ClientError(401, {"error": {"message": "Invalid API key"}}))
+        sdk.return_value.aio.models.generate_content = request
+        sdk.return_value.aio.aclose = AsyncMock()
+        result = CliRunner().invoke(main, ["shadow", "--no-gitignore", "--provider", "google"])
+        assert result.exit_code == 1
+        assert "Invalid API key" in result.output
+        assert request.await_count >= 2
+        sdk.return_value.aio.aclose.assert_awaited_once()
+        sdk.return_value.close.assert_called_once()
+
+
+@pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
+def test_google_retries_transient_sdk_errors(status, credential_settings, monkeypatch, tmp_path):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    config = Config(root_path=tmp_path, provider="google")
+    error_type = ClientError if status == 429 else ServerError
+    with (
+        patch("osoji.llm.google.genai.Client"),
+        patch.object(GoogleProvider, "complete", new_callable=AsyncMock) as complete,
+    ):
+        response = CompletionResult(
+            content="ok", tool_calls=[], input_tokens=5, output_tokens=1,
+            model="test-model", stop_reason="stop",
+        )
+        complete.side_effect = [error_type(status, {}), response]
+        runtime, _ = create_runtime(config)
+        result = asyncio.run(runtime.complete(
+            [Message(role=MessageRole.USER, content="Hello")],
+            None,
+            CompletionOptions(model="test-model", max_tokens=32, estimated_input_tokens=5),
+        ))
+        assert result.content == "ok"
+        assert result.rate_limit.retry_count == 1
+        assert complete.await_count == 2
+
 
 TOOL_DEF = ToolDefinition(
     name="test_tool",

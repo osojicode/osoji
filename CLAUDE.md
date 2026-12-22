@@ -100,7 +100,7 @@ export analysis, and string contract checking.
 - `src/osoji/config.py` — Configuration, path helpers, model tier constants
 - `src/osoji/shadow.py` — Core shadow doc generation engine
 - `src/osoji/audit.py` — Multi-phase audit orchestration
-- `src/osoji/llm/` — LLM provider abstraction (Anthropic, OpenAI, Google, OpenRouter via direct SDKs; Claude Code and OpenAI Codex via installed, signed-in CLIs), validation, token counting. CLI calls run with tools denied in an empty workspace and count against subscription quota
+- `src/osoji/llm/` — LLM provider abstraction, validation, token counting. Direct SDK providers accept API keys. Anthropic also accepts `ant auth login`, `ANTHROPIC_AUTH_TOKEN`, and federation. Google accepts Vertex AI Application Default Credentials. OpenAI accepts workload identity federation for a workload that keeps a fresh identity JWT in a file. Claude Code and OpenAI Codex use installed, signed-in CLIs with tools denied in an empty workspace and count against subscription quota.
 - `src/osoji/rate_limiter.py` — Reservation-based async rate limiter (RPM + input/output TPM)
 - `src/osoji/facts.py` — Structured facts database and queries
 - `src/osoji/symbols.py` — Symbol loading and querying from `.osoji/symbols/`

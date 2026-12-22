@@ -20,9 +20,9 @@ _GITIGNORE_ENTRIES: list[tuple[str, str]] = [
 
 # Display order and one-liner descriptions for provider selection.
 _PROVIDER_MENU: list[tuple[str, str]] = [
-    ("anthropic", "Claude models, built-in defaults"),
-    ("openai", "GPT models, built-in defaults"),
-    ("google", "Gemini models, built-in defaults"),
+    ("anthropic", "Claude models, API key or Anthropic sign-in"),
+    ("openai", "GPT models, API key or CI/cloud workload identity"),
+    ("google", "Gemini models, API key or Vertex AI sign-in"),
     ("openrouter", "Multi-provider gateway, built-in defaults"),
     ("claude-code", "Uses your Claude Code subscription (no API key needed)"),
     ("codex", "Uses your OpenAI Codex subscription (no API key needed)"),
@@ -486,9 +486,17 @@ def run_init(
         else:
             if api_key_env in existing_keys:
                 click.echo(f"   Skipping {api_key_env} in .env (already set)")
-            elif click.confirm(f"   Set {api_key_env}?", default=True):
+            elif click.confirm(
+                f"   Set {api_key_env}?" + (" (decline for keyless setup)" if spec.keyless_setup else ""),
+                default=True,
+            ):
                 value = click.prompt(f"   {api_key_env}", default="", hide_input=True)
-                env_values[api_key_env] = value
+                if value or not spec.keyless_setup:
+                    env_values[api_key_env] = value
+                else:
+                    click.echo(f"   To use keyless credentials, {spec.keyless_setup}.")
+            elif spec.keyless_setup:
+                click.echo(f"   To use keyless credentials, {spec.keyless_setup}.")
             else:
                 click.echo(f"   Skipped. Add your API key later in .env:")
                 click.echo(f"     {api_key_env}=<your-key>")
@@ -512,6 +520,8 @@ def run_init(
     else:
         if api_key_env:
             env_values[api_key_env] = ""
+            if spec.keyless_setup:
+                click.echo(f"   Set {api_key_env}, or {spec.keyless_setup}.")
         elif provider != "claude-code":
             click.echo(f"   Sign in to {spec.display_name}. No API key needed.")
         env_values["OSOJI_TOKEN"] = ""

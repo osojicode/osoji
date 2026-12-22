@@ -30,6 +30,7 @@ class TokenCounter:
         self._provider = normalize_provider_name(provider)
         self._default_model = default_model
         self._client: AsyncAnthropic | None = None
+        self._keyless = False
         self._cache: OrderedDict[str, int] = OrderedDict()
 
     @property
@@ -45,9 +46,9 @@ class TokenCounter:
 
     async def _get_client(self) -> AsyncAnthropic:
         if self._client is None:
-            from anthropic import AsyncAnthropic
+            from .anthropic import _make_anthropic_client
 
-            self._client = AsyncAnthropic()
+            self._client, self._keyless = _make_anthropic_client()
         return self._client
 
     def _resolved_model(self, model: str | None) -> str:
@@ -92,7 +93,17 @@ class TokenCounter:
         if system:
             kwargs["system"] = system
 
-        response = await client.messages.count_tokens(**kwargs)
+        from anthropic import AnthropicError
+
+        from .anthropic import _is_anthropic_credential_error
+        from .errors import keyless_auth_error
+
+        try:
+            response = await client.messages.count_tokens(**kwargs)
+        except AnthropicError as exc:
+            if self._keyless and _is_anthropic_credential_error(exc):
+                raise keyless_auth_error(self._provider, exc) from None
+            raise
         return int(response.input_tokens)
 
     async def count_text_async(self, text: str) -> int:

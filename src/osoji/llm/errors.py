@@ -43,6 +43,10 @@ def _status_code(exc: BaseException) -> int | None:
     code = getattr(exc, "status_code", None)
     if isinstance(code, int):
         return code
+    if type(exc).__module__ == "google.genai.errors":
+        code = getattr(exc, "code", None)
+        if isinstance(code, int):
+            return code
     response = getattr(exc, "response", None)
     code = getattr(response, "status_code", None)
     return code if isinstance(code, int) else None
@@ -100,6 +104,18 @@ def _message(exc: BaseException, kind: str) -> str:
     return (
         f"{prefix}permanent {kind} failure — remaining LLM calls will fail "
         f"identically: {_detail(exc)[:200]}"
+    )
+
+
+def keyless_auth_error(provider: str, exc: BaseException) -> ProviderPermanentError:
+    """Report a credential failure without exposing the SDK's auth diagnostics."""
+    from .registry import get_provider_spec
+
+    return ProviderPermanentError(
+        get_provider_spec(provider).credential_error(reauthenticate=True),
+        provider=provider,
+        reason="auth",
+        status_code=_status_code(exc),
     )
 
 

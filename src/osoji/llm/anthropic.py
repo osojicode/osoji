@@ -7,8 +7,10 @@ import os
 from typing import Any
 
 import anthropic
+from anthropic.lib.credentials import CredentialsFile, WorkloadIdentityError, default_credentials
 
 from ._provider_base import DirectProvider, _ParsedResponse
+from .errors import keyless_auth_error
 from .registry import get_provider_spec
 from .types import CompletionOptions, Message, MessageRole
 
@@ -72,6 +74,54 @@ def _tool_instruction(tool_choice: dict[str, Any]) -> str:
     return "Respond by calling one of the provided tools."
 
 
+def anthropic_keyless_settings() -> str | None:
+    """Describe the local credential route without fetching an access token."""
+    if os.environ.get("ANTHROPIC_AUTH_TOKEN"):
+        return "ANTHROPIC_AUTH_TOKEN"
+
+    try:
+        if not os.environ.get("ANTHROPIC_API_KEY"):
+            if default_credentials() is None:
+                return None
+        # The SDK skips discovery when a key is present. Check the shadowed
+        # settings in the same order without changing the environment.
+        elif os.environ.get("ANTHROPIC_PROFILE"):
+            CredentialsFile().extra_headers()
+
+        if os.environ.get("ANTHROPIC_PROFILE"):
+            return "ANTHROPIC_PROFILE"
+        if (
+            os.environ.get("ANTHROPIC_FEDERATION_RULE_ID")
+            and os.environ.get("ANTHROPIC_ORGANIZATION_ID")
+            and (os.environ.get("ANTHROPIC_IDENTITY_TOKEN_FILE") or os.environ.get("ANTHROPIC_IDENTITY_TOKEN"))
+        ):
+            return "Anthropic workload identity federation"
+        CredentialsFile().extra_headers()
+    except anthropic.CredentialsError:
+        return None
+    return "Anthropic sign-in profile"
+
+
+def _make_anthropic_client() -> tuple[anthropic.AsyncAnthropic, bool]:
+    spec = get_provider_spec("anthropic")
+    api_key = os.environ.get(spec.api_key_env)
+    if api_key:
+        return anthropic.AsyncAnthropic(api_key=api_key), False
+    try:
+        client = anthropic.AsyncAnthropic()
+    except anthropic.CredentialsError:
+        raise RuntimeError(spec.credential_error()) from None
+    if client.credentials is None and client.auth_token is None:
+        raise RuntimeError(spec.credential_error())
+    return client, True
+
+
+def _is_anthropic_credential_error(exc: Exception) -> bool:
+    if isinstance(exc, WorkloadIdentityError):
+        return not isinstance(exc, anthropic.APIConnectionError)
+    return isinstance(exc, (anthropic.AuthenticationError, anthropic.CredentialsError))
+
+
 class AnthropicProvider(DirectProvider):
     """Anthropic Claude provider using the anthropic SDK."""
 
@@ -83,14 +133,7 @@ class AnthropicProvider(DirectProvider):
 
     def __init__(self) -> None:
         super().__init__()
-        spec = get_provider_spec("anthropic")
-        api_key = os.environ.get(spec.api_key_env)
-        if not api_key:
-            raise RuntimeError(
-                f"{spec.api_key_env} environment variable is not set. "
-                f"Please set it to your {spec.display_name} API key."
-            )
-        self._client = anthropic.AsyncAnthropic(api_key=api_key)
+        self._client, self._keyless = _make_anthropic_client()
         self._thinking = _read_knob(ENV_THINKING, _THINKING_MODES)
         self._effort = _read_knob(ENV_EFFORT, _EFFORT_LEVELS)
         self._unsupported: dict[str, set[str]] = {}
@@ -100,7 +143,12 @@ class AnthropicProvider(DirectProvider):
         return "anthropic"
 
     async def _call_api(self, **kwargs: Any) -> Any:
-        return await self._client.messages.create(**kwargs)
+        try:
+            return await self._client.messages.create(**kwargs)
+        except anthropic.AnthropicError as exc:
+            if self._keyless and _is_anthropic_credential_error(exc):
+                raise keyless_auth_error(self.name, exc) from None
+            raise
 
     def _build_request_kwargs(
         self,

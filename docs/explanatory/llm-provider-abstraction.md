@@ -77,6 +77,15 @@ The fifth provider subclasses `LLMProvider` directly rather than `LiteLLMProvide
 
 Early in development, each provider had a separate implementation using its native SDK. The current design consolidates all provider logic into `LiteLLMProvider`, with the named wrappers existing only for API key validation and naming. This approach favors broader model coverage and reduced code duplication over SDK-specific optimizations. The `_parse_response` method in `LiteLLMProvider` dynamically detects whether a response is in Anthropic or OpenAI format and dispatches accordingly, so the same code path handles all providers.
 
+### API provider credentials
+
+The provider's API key takes precedence over keyless credentials. `osoji config show` reports the credential route without exposing credential values. Interactive `osoji init` offers keyless setup guidance when you decline the key prompt.
+
+- **Anthropic** uses `ANTHROPIC_API_KEY` when set. Otherwise, the SDK resolves `ANTHROPIC_AUTH_TOKEN`, an explicit `ANTHROPIC_PROFILE`, workload identity federation, then the active profile from `ant auth login`. For environment-based federation, set `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, and `ANTHROPIC_IDENTITY_TOKEN_FILE` or `ANTHROPIC_IDENTITY_TOKEN`.
+- **Google** uses `GEMINI_API_KEY` when set. With Vertex AI enabled in the environment, the SDK sends the key to Vertex AI express mode. To use an AI Studio key, unset `GOOGLE_GENAI_USE_VERTEXAI` and any enabled `GOOGLE_GENAI_USE_ENTERPRISE` setting. For Vertex AI with ADC, enable Vertex AI on your Google Cloud project, run `gcloud auth application-default login`, and set `GOOGLE_GENAI_USE_VERTEXAI=true`, `GOOGLE_CLOUD_PROJECT`, and `GOOGLE_CLOUD_LOCATION`. The location defaults to `global`. The SDK expands bare model IDs to Google publisher model names. If a tier is unavailable in your location, set an available model in `[providers.google]`.
+- **OpenAI** uses `OPENAI_API_KEY` when set. For a workload that keeps a fresh identity JWT in a file, configure federation in OpenAI. Set osoji's own settings `OSOJI_OPENAI_IDENTITY_PROVIDER_ID` and `OSOJI_OPENAI_SERVICE_ACCOUNT_ID` to the OpenAI resource IDs and `OSOJI_OPENAI_SUBJECT_TOKEN_FILE` to the JWT file path. Osoji reads the file at each exchange. If the token in the file goes stale, refresh will fail.
+- **OpenRouter** requires `OPENROUTER_API_KEY`.
+
 ### OpenAI Codex CLI
 
 `CodexProvider` requires an installed, signed-in Codex CLI. Calls run with

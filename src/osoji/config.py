@@ -726,10 +726,52 @@ class Config:
 
         return self._resolved_policy.model_for(tier)
 
-    def format_resolution_banner(self) -> str:
-        """Return a human-readable summary of config resolution."""
+    def format_resolution_banner(self, *, always_show_credentials: bool = False) -> str:
+        """Return config provenance and report credentials when requested or ambiguous."""
+        from .llm.registry import get_provider_spec
 
-        return format_policy_trace(self.config_snapshot)
+        banner = format_policy_trace(self.config_snapshot)
+        spec = get_provider_spec(self.provider)
+        if not spec.api_key_env:
+            if always_show_credentials:
+                return f"{banner}\nCredentials: managed by {spec.display_name}."
+            return banner
+
+        has_key = bool(os.environ.get(spec.api_key_env))
+        if not (always_show_credentials or has_key):
+            return banner
+
+        keyless = None
+        if spec.name == "anthropic":
+            from .llm.anthropic import anthropic_keyless_settings
+
+            keyless = anthropic_keyless_settings()
+        elif spec.name == "google":
+            from .llm.google import google_vertex_flag, google_vertex_settings
+
+            if google_vertex_settings():
+                keyless = "Vertex AI Application Default Credentials (project configured)"
+        elif spec.name == "openai":
+            from .llm.openai import openai_identity_settings
+
+            if openai_identity_settings():
+                keyless = "OpenAI workload identity (JWT file configured)"
+
+        if not always_show_credentials and not keyless:
+            return banner
+        if has_key:
+            detail = f"using the API key from {spec.api_key_env}"
+            if spec.name == "google":
+                flag, enabled = google_vertex_flag()
+                if enabled:
+                    detail += f". The key is being sent to Vertex AI express mode. For an AI Studio key, unset {flag}"
+                    if flag == "GOOGLE_GENAI_USE_ENTERPRISE" and os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in {"true", "1"}:
+                        detail += " and GOOGLE_GENAI_USE_VERTEXAI"
+        elif keyless:
+            detail = f"keyless settings found for {keyless}"
+        else:
+            detail = "no credentials configured"
+        return f"{banner}\nCredentials: {detail}."
 
     def _to_relative(self, path: Path) -> Path:
         """Normalize a path to project-relative, accepting both absolute and relative."""

@@ -73,17 +73,16 @@ class RateLimitedProvider(LLMProvider):
         reservation_key = options.reservation_key or "default"
         retry_count = 0
 
-        # Circuit open: a prior call already hit a permanent failure. Fail fast
-        # without reserving budget or issuing another doomed request.
-        if self._circuit_breaker is not None and self._circuit_breaker.tripped:
-            raise self._circuit_breaker.error
-
         while True:
-            estimated_input_tokens = await self._estimate_input_tokens(
-                messages,
-                system,
-                options,
-            )
+            # Circuit open: fail before reserving budget or making another request.
+            if self._circuit_breaker is not None and self._circuit_breaker.tripped:
+                raise self._circuit_breaker.error
+            try:
+                estimated_input_tokens = await self._estimate_input_tokens(messages, system, options)
+            except ProviderPermanentError as exc:
+                if self._circuit_breaker is not None:
+                    self._circuit_breaker.trip(exc)
+                raise
             reserved_input_tokens = (
                 math.ceil(estimated_input_tokens * self._rate_limiter.input_safety_multiplier)
                 if estimated_input_tokens > 0
@@ -97,6 +96,9 @@ class RateLimitedProvider(LLMProvider):
             )
 
             try:
+                # A concurrent request can trip the breaker while this one waits for a ticket.
+                if self._circuit_breaker is not None and self._circuit_breaker.tripped:
+                    raise self._circuit_breaker.error
                 result = await self._provider.complete(messages, system, options)
             except Exception as exc:
                 if not self._is_retryable_error(exc):
@@ -108,6 +110,8 @@ class RateLimitedProvider(LLMProvider):
                     if permanent is not None:
                         if self._circuit_breaker is not None:
                             self._circuit_breaker.trip(permanent)
+                        if permanent is exc:
+                            raise
                         raise permanent from exc
                     raise
                 retry_after = self._extract_retry_after(exc) or min(30.0, float(2 ** retry_count))
@@ -194,6 +198,8 @@ class RateLimitedProvider(LLMProvider):
                         model=options.model,
                     ),
                 )
+            except ProviderPermanentError:
+                raise
             except Exception:
                 pass
 
@@ -242,15 +248,10 @@ class RateLimitedProvider(LLMProvider):
         except ImportError:
             pass
 
-        # Google SDK errors
+        # google-genai reports status in APIError.code.
         try:
-            from google.api_core import exceptions as _g
-            if isinstance(exc, (
-                _g.ResourceExhausted,
-                _g.ServiceUnavailable,
-                _g.InternalServerError,
-                _g.DeadlineExceeded,
-            )):
+            from google.genai import errors as _g
+            if isinstance(exc, _g.APIError) and exc.code in {429, 500, 502, 503, 504}:
                 return True
         except ImportError:
             pass
