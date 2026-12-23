@@ -113,7 +113,7 @@ jobs:
           python scripts/license_scan.py collect-npm --scope npm \
             --title "TypeScript plugin: npm packages (not locked)" \
             --root .scan/npm --out ".scan/out/npm-${RUNNER_OS}.json"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: license-collect-${{ matrix.os }}
           path: .scan/out/
@@ -181,7 +181,7 @@ jobs:
             --require-scope dev --require-scope tools \
             --markdown license-report/license-report.md \
             --json license-report/license-report.json
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: license-report
