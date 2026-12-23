@@ -77,6 +77,38 @@ def pytest_collection_modifyitems(config, items):
         items[:] = remaining
 
 
+_LIVE_MARKERS = ("prompt_regression", "live_smoke", "corpus_evaluate")
+_SIGN_IN_SETTINGS = (
+    "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "ANTHROPIC_FEDERATION_RULE_ID",
+    "ANTHROPIC_ORGANIZATION_ID", "ANTHROPIC_IDENTITY_TOKEN", "ANTHROPIC_IDENTITY_TOKEN_FILE",
+    "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_ENTERPRISE", "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION", "GOOGLE_APPLICATION_CREDENTIALS",
+    "OSOJI_OPENAI_IDENTITY_PROVIDER_ID", "OSOJI_OPENAI_SERVICE_ACCOUNT_ID",
+    "OSOJI_OPENAI_SUBJECT_TOKEN_FILE",
+)
+
+
+@pytest.fixture(autouse=True)
+def _no_machine_sign_in(request, monkeypatch, tmp_path_factory):
+    """Hide the developer's own vendor sign-ins from tests.
+
+    A provider with no API key falls back to whatever sign-in the machine
+    has (an Anthropic CLI profile, Google application default credentials).
+    Tests must see the same thing on every machine, so each one starts with
+    empty credential stores and none of the keyless settings. Tests that make
+    live calls keep the real environment.
+    """
+    if any(request.node.get_closest_marker(name) for name in _LIVE_MARKERS):
+        yield
+        return
+    empty = tmp_path_factory.mktemp("no-sign-in")
+    monkeypatch.setenv("ANTHROPIC_CONFIG_DIR", str(empty / "anthropic"))
+    monkeypatch.setenv("CLOUDSDK_CONFIG", str(empty / "gcloud"))
+    for name in _SIGN_IN_SETTINGS:
+        monkeypatch.delenv(name, raising=False)
+    yield
+
+
 @pytest.fixture(autouse=True)
 def _clear_repo_files_cache():
     """Clear the git ls-files cache before and after each test."""
