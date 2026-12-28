@@ -95,8 +95,9 @@ def _no_machine_sign_in(request, monkeypatch, tmp_path_factory):
     A provider with no API key falls back to whatever sign-in the machine
     has (an Anthropic CLI profile, Google application default credentials).
     Tests must see the same thing on every machine, so each one starts with
-    empty credential stores and none of the keyless settings. Tests that make
-    live calls keep the real environment.
+    empty credential stores and none of the keyless settings, and the CLI
+    does not load the checkout's own ``.env`` file. Tests that make live
+    calls keep the real environment.
     """
     if any(request.node.get_closest_marker(name) for name in _LIVE_MARKERS):
         yield
@@ -106,6 +107,7 @@ def _no_machine_sign_in(request, monkeypatch, tmp_path_factory):
     monkeypatch.setenv("CLOUDSDK_CONFIG", str(empty / "gcloud"))
     for name in _SIGN_IN_SETTINGS:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("osoji.cli.load_dotenv", lambda *args, **kwargs: False)
     yield
 
 
