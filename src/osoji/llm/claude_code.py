@@ -56,6 +56,7 @@ class ClaudeCodeProvider(CLIProvider):
                 "(https://docs.anthropic.com/en/docs/claude-code) "
                 "or set OSOJI_CLAUDE_PATH to the binary location."
             )
+        super().__init__()
         self._claude_path = resolved
 
     @property

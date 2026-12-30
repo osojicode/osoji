@@ -695,6 +695,31 @@ def test_openai_provider_logs_each_attempt(tmp_path, openai_provider):
     assert entries[1]["response"]["tool_calls"][0]["name"] == "test_tool"
 
 
+def test_openai_provider_warns_for_unserializable_interaction(tmp_path, openai_provider, caplog):
+    log = tmp_path / "interactions.jsonl"
+    openai_provider.set_interaction_log_path(log)
+    response = _make_openai_response(content="ok", finish_reason="stop")
+    openai_provider._client.chat.completions.create = AsyncMock(return_value=response)
+    tool = ToolDefinition("test_tool", "Test tool", {"type": "object", "default": object()})
+
+    result = asyncio.run(
+        openai_provider.complete(
+            messages=[Message(role=MessageRole.USER, content="Test")],
+            system=None,
+            options=CompletionOptions(model="gpt-4.1-mini", tools=[tool]),
+        )
+    )
+
+    assert result.content == "ok"
+    assert log.read_text(encoding="utf-8") == ""
+    assert any(
+        record.levelname == "WARNING"
+        and "Failed to write LLM interaction log" in record.message
+        and "not JSON serializable" in record.message
+        for record in caplog.records
+    )
+
+
 def test_openai_provider_forwards_explicit_temperature(openai_provider):
     response = _make_openai_response(content="ok", finish_reason="stop")
     openai_provider._client.chat.completions.create = AsyncMock(return_value=response)
