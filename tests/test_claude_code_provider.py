@@ -227,8 +227,10 @@ async def test_tool_description_in_prompt():
 
 
 @pytest.mark.asyncio
-async def test_validation_retry_then_success():
+async def test_validation_retry_then_success(tmp_path):
     p = _provider()
+    log = tmp_path / "logs" / "interactions.jsonl"
+    p.set_interaction_log_path(log)
     # First call: invalid (score is string, not integer)
     bad_output = {"summary": "ok", "score": "not-a-number"}
     # Second call: valid
@@ -237,12 +239,12 @@ async def test_validation_retry_then_success():
     proc1 = _make_process(json.dumps(_cli_response(structured_output=bad_output)).encode())
     proc2 = _make_process(json.dumps(_cli_response(structured_output=good_output)).encode())
 
-    with patch("asyncio.create_subprocess_exec", side_effect=[proc1, proc2]):
+    with patch("asyncio.create_subprocess_exec", side_effect=[proc1, proc2]) as launch:
         result = await p.complete(
             [Message(role=MessageRole.USER, content="Analyze")],
-            system=None,
+            system="Analyze carefully.",
             options=CompletionOptions(
-                model="sonnet",
+                model="anthropic/claude-code/sonnet",
                 tools=[TOOL_DEF],
                 tool_choice={"type": "tool", "name": "submit_result"},
             ),
@@ -252,6 +254,24 @@ async def test_validation_retry_then_success():
     # Token counts accumulated across retries
     assert result.input_tokens == 200
     assert result.output_tokens == 100
+    entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    assert [(e["attempt"], e["sequence"]) for e in entries] == [(1, 1), (2, 2)]
+    for entry, proc, output, call in zip(
+        entries, (proc1, proc2), (bad_output, good_output), launch.call_args_list, strict=True,
+    ):
+        assert entry["provider"] == "claude-code"
+        assert entry["timestamp"].endswith("Z")
+        args = call.args
+        assert entry["request"]["model"] == args[args.index("--model") + 1] == "sonnet"
+        assert entry["request"]["messages"] == [
+            {"role": "system", "content": args[args.index("--system-prompt") + 1]},
+            {"role": "user", "content": proc.communicate.call_args.kwargs["input"].decode()},
+        ]
+        assert entry["request"]["messages"][0]["content"] == "Analyze carefully."
+        assert entry["request"]["tool_choice"] == {"type": "tool", "name": "submit_result"}
+        response = entry["response"]
+        assert (response["input_tokens"], response["output_tokens"]) == (100, 50)
+        assert response["tool_calls"][0]["input"] == output
 
 
 # ------------------------------------------------------------------
@@ -372,9 +392,11 @@ def test_model_mapping_passthrough():
 
 
 @pytest.mark.asyncio
-async def test_cli_error_raises_exception():
+async def test_cli_error_raises_exception(tmp_path):
     p = _provider()
-    proc = _make_process(b"", returncode=1, stderr_data=b"auth failed")
+    log = tmp_path / "interactions.jsonl"
+    p.set_interaction_log_path(log)
+    proc = _make_process(b"raw stdout", returncode=1, stderr_data=b"auth failed")
 
     with patch("asyncio.create_subprocess_exec", return_value=proc):
         with pytest.raises(ClaudeCodeCLIError, match="auth failed"):
@@ -383,6 +405,14 @@ async def test_cli_error_raises_exception():
                 system=None,
                 options=CompletionOptions(model="sonnet"),
             )
+
+    entry = json.loads(log.read_text(encoding="utf-8"))
+    assert entry["error"] == {
+        "type": "ClaudeCodeCLIError",
+        "message": "claude-code CLI attempt failed (exit code 1)",
+        "exit_code": 1,
+    }
+    assert "response" not in entry
 
 
 @pytest.mark.asyncio
@@ -483,7 +513,10 @@ async def test_subprocess_session_and_case_insensitive_key_filter(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("interruption", [TimeoutError, asyncio.CancelledError])
-async def test_cli_interruption_kills_process_tree(interruption):
+async def test_cli_interruption_kills_process_tree(interruption, tmp_path):
+    p = _provider()
+    log = tmp_path / "interactions.jsonl"
+    p.set_interaction_log_path(log)
     proc = _make_process(json.dumps(_cli_response()).encode())
     proc.pid = 12345
     real_wait_for = asyncio.wait_for
@@ -493,6 +526,13 @@ async def test_cli_interruption_kills_process_tree(interruption):
             raise interruption
         return await real_wait_for(awaitable, timeout)
 
+    async def complete():
+        return await p.complete(
+            [Message(role=MessageRole.USER, content="prompt")],
+            system=None,
+            options=CompletionOptions(model="sonnet"),
+        )
+
     with (
         patch("asyncio.create_subprocess_exec", return_value=proc) as launch,
         patch("asyncio.wait_for", side_effect=interrupt_communication),
@@ -501,16 +541,21 @@ async def test_cli_interruption_kills_process_tree(interruption):
             killer = MagicMock(returncode=0, wait=AsyncMock())
             launch.side_effect = [proc, killer]
             with pytest.raises(interruption):
-                await _provider()._execute_cli(["claude"], "prompt")
+                await complete()
             assert launch.call_args.args[1:] == ("/PID", str(proc.pid), "/T", "/F")
             killer.wait.assert_awaited_once()
         else:
             import signal
 
             with patch("os.killpg") as kill_group, pytest.raises(interruption):
-                await _provider()._execute_cli(["claude"], "prompt")
+                await complete()
             kill_group.assert_called_once_with(proc.pid, signal.SIGKILL)
     proc.kill.assert_called_once()
+    entry = json.loads(log.read_text(encoding="utf-8"))
+    assert entry["attempt"] == 1
+    assert entry["error"]["type"] == interruption.__name__
+    assert entry["error"]["message"] == "claude-code CLI attempt failed"
+    assert "response" not in entry
 
 
 # ------------------------------------------------------------------

@@ -7,11 +7,9 @@ import logging
 import os
 from abc import abstractmethod
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Callable
 
-from .base import LLMProvider
+from ._interaction_log import LoggedProvider
 from .tokens import estimate_completion_input_tokens_offline
 from .types import (
     CompletionOptions,
@@ -71,7 +69,7 @@ def _disable_wmi_if_needed() -> None:
     logger.debug("Disabled platform._wmi to prevent WMI deadlock (Python 3.13+ on Windows)")
 
 
-class DirectProvider(LLMProvider):
+class DirectProvider(LoggedProvider):
     """Abstract base for providers that call an SDK directly (no litellm)."""
 
     # Largest max_tokens the provider's models accept; None means unknown and
@@ -110,11 +108,7 @@ class DirectProvider(LLMProvider):
 
     def __init__(self) -> None:
         _disable_wmi_if_needed()
-        self._interaction_log_path: Path | None = None
-        self._interaction_log_sequence = 0
-        env_log_path = os.environ.get("OSOJI_LLM_LOG_PATH")
-        if env_log_path:
-            self.set_interaction_log_path(env_log_path)
+        super().__init__()
 
     @abstractmethod
     async def _call_api(self, **kwargs: Any) -> Any:
@@ -142,15 +136,6 @@ class DirectProvider(LLMProvider):
 
     async def close(self) -> None:
         pass
-
-    def set_interaction_log_path(self, path: str | os.PathLike[str] | None) -> None:
-        """Enable JSONL logging for each provider interaction."""
-        if not path:
-            self._interaction_log_path = None
-            return
-        resolved = Path(path)
-        resolved.parent.mkdir(parents=True, exist_ok=True)
-        self._interaction_log_path = resolved
 
     @property
     def llm_timeout(self) -> int:
@@ -319,21 +304,15 @@ class DirectProvider(LLMProvider):
         if self._interaction_log_path is None:
             return
         wire = request_kwargs if wire_kwargs is None else wire_kwargs
-        self._interaction_log_sequence += 1
-        entry: dict[str, Any] = {
-            "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "sequence": self._interaction_log_sequence,
-            "provider": self.name,
-            "attempt": attempt,
-            "request": {
-                "model": wire.get("model"),
-                "messages": wire.get("messages"),
-                "max_tokens": wire.get("max_tokens"),
-                "temperature": wire.get("temperature"),
-                "tools": wire.get("tools"),
-                # What the call site asked for; cost attribution filters on it.
-                "tool_choice": request_kwargs.get("tool_choice"),
-            },
+        entry = self._interaction_header(attempt)
+        entry["request"] = {
+            "model": wire.get("model"),
+            "messages": wire.get("messages"),
+            "max_tokens": wire.get("max_tokens"),
+            "temperature": wire.get("temperature"),
+            "tools": wire.get("tools"),
+            # What the call site asked for; cost attribution filters on it.
+            "tool_choice": request_kwargs.get("tool_choice"),
         }
         if wire.get("tool_choice") != request_kwargs.get("tool_choice"):
             entry["request"]["wire_tool_choice"] = wire.get("tool_choice")
@@ -346,29 +325,11 @@ class DirectProvider(LLMProvider):
             entry["response"] = {
                 "format": parsed.response_format,
                 "assistant_message": parsed.assistant_message,
-                "content": parsed.result.content,
-                "tool_calls": [
-                    {"id": tc.id, "name": tc.name, "input": tc.input}
-                    for tc in parsed.result.tool_calls
-                ],
-                "input_tokens": parsed.result.input_tokens,
-                "output_tokens": parsed.result.output_tokens,
-                "model": parsed.result.model,
-                "stop_reason": parsed.result.stop_reason,
+                **self._interaction_response(parsed.result),
             }
         if error is not None:
             entry["error"] = {"type": type(error).__name__, "message": str(error)}
-        try:
-            self._interaction_log_path.parent.mkdir(parents=True, exist_ok=True)
-            with self._interaction_log_path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(entry, ensure_ascii=False))
-                handle.write("\n")
-        except OSError as exc:
-            logger.warning(
-                "Failed to write LLM interaction log to %s: %s",
-                self._interaction_log_path,
-                exc,
-            )
+        self._append_interaction(entry)
 
     # ------------------------------------------------------------------ #
     # Shared response parsers (called by subclass _parse_sdk_response)

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from .base import LLMProvider
+from ._interaction_log import LoggedProvider
 from .errors import classify_permanent_error
 from .types import (
     CLIToolExecutionError,
@@ -26,6 +26,7 @@ from .types import (
     CompletionResult,
     Message,
     MessageRole,
+    ProviderPermanentError,
     RequiredToolCallError,
     SubscriptionCLIError,
     ToolCall,
@@ -64,7 +65,12 @@ def child_environment(keep: frozenset[str] | set[str] = frozenset()) -> dict[str
     }
 
 
-class CLIProvider(LLMProvider):
+class CLIProvider(LoggedProvider):
+    @abstractmethod
+    def _map_model(self, model: str) -> str:
+        """Return the model as passed to the CLI."""
+        ...
+
     @abstractmethod
     async def _execute_and_parse(
         self, prompt: str, system: str | None, options: CompletionOptions,
@@ -84,7 +90,7 @@ class CLIProvider(LLMProvider):
         if forced_tool:
             prompt = self._inject_tool_description(prompt, forced_tool)
 
-        result = await self._execute_and_parse(prompt, system, options, forced_tool)
+        result = await self._complete_attempt(prompt, system, options, forced_tool, attempt=1)
 
         if forced_tool is None:
             return result
@@ -103,8 +109,8 @@ class CLIProvider(LLMProvider):
                         stop_reason=result.stop_reason,
                     )
                 prompt = self._append_missing_tool_feedback(prompt, forced_tool)
-                result = await self._execute_and_parse(
-                    prompt, system, options, forced_tool,
+                result = await self._complete_attempt(
+                    prompt, system, options, forced_tool, attempt=attempts + 1,
                 )
                 total_input += result.input_tokens
                 total_output += result.output_tokens
@@ -131,12 +137,70 @@ class CLIProvider(LLMProvider):
                 )
 
             prompt = self._append_validation_feedback(prompt, errors)
-            result = await self._execute_and_parse(
-                prompt, system, options, forced_tool,
+            result = await self._complete_attempt(
+                prompt, system, options, forced_tool, attempt=attempts + 1,
             )
             total_input += result.input_tokens
             total_output += result.output_tokens
             attempts += 1
+
+    async def _complete_attempt(
+        self, prompt: str, system: str | None, options: CompletionOptions,
+        forced_tool: ToolDefinition | None, *, attempt: int,
+    ) -> CompletionResult:
+        if self._interaction_log_path is None:
+            return await self._execute_and_parse(prompt, system, options, forced_tool)
+
+        messages = []
+        effective_system = self._effective_system(system)
+        if effective_system:
+            messages.append({"role": "system", "content": effective_system})
+        messages.append({"role": "user", "content": prompt})
+        request = {
+            "model": self._map_model(options.model),
+            "messages": messages,
+            "max_tokens": options.max_tokens,
+            "temperature": options.temperature,
+            "tools": [
+                {"name": tool.name, "description": tool.description, "input_schema": tool.input_schema}
+                for tool in options.tools
+            ],
+            "tool_choice": options.tool_choice,
+        }
+        try:
+            result = await self._execute_and_parse(prompt, system, options, forced_tool)
+        except (Exception, asyncio.CancelledError) as exc:
+            # CLI exceptions can embed raw stdout, stderr, and arguments.
+            # Persist only a summary made from structured diagnostic fields.
+            message = f"{self.name} CLI attempt failed"
+            error: dict[str, Any] = {"type": type(exc).__name__}
+            source = exc
+            if isinstance(exc, ProviderPermanentError) and isinstance(exc.__cause__, SubscriptionCLIError):
+                source = exc.__cause__
+            exit_code = getattr(source, "exit_code", None)
+            if type(exit_code) is int:
+                message += f" (exit code {exit_code})"
+                error["exit_code"] = exit_code
+            error["message"] = message
+            if isinstance(exc, TimeoutError):
+                timeout = getattr(exc, "timeout_seconds", None)
+                if type(timeout) is int:
+                    error["timeout_seconds"] = timeout
+            permanent = classify_permanent_error(exc)
+            if permanent is not None:
+                error["reason"] = permanent.reason
+            entry = self._interaction_header(attempt)
+            entry.update(request=request, error=error)
+            self._append_interaction(entry)
+            raise
+
+        entry = self._interaction_header(attempt)
+        entry.update(request=request, response=self._interaction_response(result))
+        self._append_interaction(entry)
+        return result
+
+    def _effective_system(self, system: str | None) -> str | None:
+        return system
 
     async def close(self) -> None:
         pass
@@ -367,10 +431,12 @@ async def run_cli(
         await communication
         if isinstance(exc, asyncio.CancelledError):
             raise
-        raise TimeoutError(
+        error = TimeoutError(
             f"{display_name} CLI timed out after {timeout}s. "
             "Set OSOJI_LLM_TIMEOUT to a higher value (e.g. 1800)."
-        ) from exc
+        )
+        setattr(error, "timeout_seconds", timeout)
+        raise error from exc
     return proc.returncode, stdout.decode("utf-8", "replace"), stderr.decode("utf-8", "replace")
 
 

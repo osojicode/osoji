@@ -14,7 +14,7 @@ import pytest
 from osoji.config import Config
 from osoji.llm import (
     CLIToolExecutionError, CompletionOptions, Message, MessageRole,
-    SubscriptionCLIError, ToolDefinition, create_provider,
+    SubscriptionCLIError, ToolDefinition, ToolSchemaValidationError, create_provider,
 )
 from osoji.llm.errors import ProviderCircuitBreaker, classify_permanent_error
 from osoji.llm.codex import _drop_optional_nulls
@@ -170,6 +170,117 @@ async def test_plain_and_lockdown(cli):
     assert call["stdin"] == _MESSAGES[0].content
 
 
+async def test_interaction_log_from_environment(cli, tmp_path, monkeypatch):
+    _, scenario, _ = cli
+    log = tmp_path / "logs" / "interactions.jsonl"
+    monkeypatch.setenv("OSOJI_LLM_LOG_PATH", str(log))
+    provider = create_provider("codex")
+    scenario(events=_answer(), last="not-for-the-cli")
+    result = await provider.complete(_MESSAGES, _SYSTEM, CompletionOptions(model="other/model"))
+
+    entry, = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    assert entry["request"]["messages"] == [
+        {"role": "system", "content": _SYSTEM},
+        {"role": "user", "content": _MESSAGES[0].content},
+    ]
+    assert entry["response"]["content"] == result.content == "not-for-the-cli"
+    assert entry["response"]["model"] == "other/model"
+    assert (entry["response"]["input_tokens"], entry["response"]["output_tokens"]) == (22, 4)
+
+
+async def test_interaction_log_preserves_text_with_short_credential_value(cli, tmp_path, monkeypatch):
+    provider, scenario, invocations = cli
+    log = tmp_path / "interactions.jsonl"
+    provider.set_interaction_log_path(log)
+    monkeypatch.setenv("SOME_TOKEN", "1")
+    scenario(events=_answer(), last="answer 1")
+
+    await provider.complete(
+        [Message(MessageRole.USER, "prompt 1")], None,
+        CompletionOptions(
+            model="codex/model-1",
+            tools=[ToolDefinition("report1", "Report records", _SCHEMA)],
+        ),
+    )
+
+    entry = json.loads(log.read_text(encoding="utf-8"))
+    call, = invocations()
+    assert entry["request"]["messages"][-1]["content"] == call["stdin"] == "prompt 1"
+    assert entry["request"]["model"] == call["args"][call["args"].index("-m") + 1] == "model-1"
+    assert entry["request"]["tools"][0]["name"] == "report1"
+    assert entry["response"]["content"] == "answer 1"
+
+
+async def test_interaction_log_records_cli_error(cli, tmp_path):
+    provider, scenario, _ = cli
+    log = tmp_path / "interactions.jsonl"
+    provider.set_interaction_log_path(log)
+    scenario(exit=1, stderr="OPENAI_API_KEY=not-for-the-cli")
+    with pytest.raises(SubscriptionCLIError, match="not-for-the-cli"):
+        await provider.complete(_MESSAGES, None, CompletionOptions(model=""))
+
+    entry = json.loads(log.read_text(encoding="utf-8"))
+    assert entry["attempt"] == 1
+    assert entry["error"] == {
+        "type": "SubscriptionCLIError",
+        "message": "codex CLI attempt failed (exit code 1)",
+        "exit_code": 1,
+    }
+    assert entry["request"]["messages"][0] == {
+        "role": "system", "content": "Answer the user's request using only the supplied text.",
+    }
+    assert "response" not in entry
+
+
+async def test_interaction_log_records_each_tool_validation_attempt(cli, tmp_path):
+    provider, scenario, invocations = cli
+    log = tmp_path / "interactions.jsonl"
+    provider.set_interaction_log_path(log)
+    data = {"records": [{"name": 1}]}
+    scenario(events=_answer(), last=json.dumps(data))
+    options = CompletionOptions(
+        model="", tools=[ToolDefinition("report", "Report records", _SCHEMA)],
+        tool_choice={"type": "tool", "name": "report"},
+    )
+
+    with pytest.raises(ToolSchemaValidationError):
+        await provider.complete(_MESSAGES, None, options)
+
+    entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    assert [(entry["attempt"], entry["sequence"]) for entry in entries] == [(1, 1), (2, 2), (3, 3)]
+    for entry, call in zip(entries, invocations(), strict=True):
+        assert entry["request"]["messages"][-1]["content"] == call["stdin"]
+        assert entry["response"]["tool_calls"][0]["input"] == data
+        assert (entry["response"]["input_tokens"], entry["response"]["output_tokens"]) == (22, 4)
+    assert "Schema validation errors" in entries[1]["request"]["messages"][-1]["content"]
+
+
+async def test_no_interaction_log_without_path(cli, tmp_path, monkeypatch):
+    _, scenario, _ = cli
+    monkeypatch.delenv("OSOJI_LLM_LOG_PATH", raising=False)
+    provider = create_provider("codex")
+    scenario(events=_answer(), last="final answer")
+    await provider.complete(_MESSAGES, None, CompletionOptions(model=""))
+
+    assert list(tmp_path.rglob("*.jsonl")) == [tmp_path / "invocations.jsonl"]
+
+
+async def test_interaction_log_write_failure_warns(cli, tmp_path, caplog):
+    provider, scenario, _ = cli
+    log = tmp_path / "interactions.jsonl"
+    log.mkdir()
+    provider.set_interaction_log_path(log)
+    scenario(events=_answer(), last="final answer")
+
+    result = await provider.complete(_MESSAGES, None, CompletionOptions(model=""))
+
+    assert result.content == "final answer"
+    assert any(
+        record.levelname == "WARNING" and "Failed to write LLM interaction log" in record.message
+        for record in caplog.records
+    )
+
+
 @pytest.mark.parametrize("optional", [False, True])
 async def test_structured_output(cli, optional):
     provider, scenario, invocations = cli
@@ -226,13 +337,15 @@ async def test_tool_execution_discards_answer_even_after_final_event(cli, item):
 
 
 @pytest.mark.parametrize("reason", ["billing", "auth"])
-async def test_permanent_failure_trips_circuit(cli, reason):
+async def test_permanent_failure_trips_circuit(cli, reason, tmp_path):
     provider, scenario, invocations = cli
+    log = tmp_path / "interactions.jsonl"
+    provider.set_interaction_log_path(log)
     error = (
         "You've hit your usage limit. Try again at 3:05 PM."
         if reason == "billing" else "Not logged in. Run codex login."
     )
-    scenario(events=[{"type": "item.completed", "item": {"id": "e", "type": "error", "message": error}}])
+    scenario(exit=1, events=[{"type": "item.completed", "item": {"id": "e", "type": "error", "message": error}}])
     breaker = ProviderCircuitBreaker()
     wrapped = RateLimitedProvider(
         provider, RateLimiter(get_config_with_overrides("codex")), circuit_breaker=breaker,
@@ -244,6 +357,13 @@ async def test_permanent_failure_trips_circuit(cli, reason):
         assert exc.value.provider == "codex"
         assert breaker.error is exc.value
     assert len(invocations()) == 1
+    entry = json.loads(log.read_text(encoding="utf-8"))
+    assert entry["error"] == {
+        "type": "ProviderPermanentError",
+        "message": "codex CLI attempt failed (exit code 1)",
+        "exit_code": 1,
+        "reason": reason,
+    }
 
 
 async def test_transient_failure_retries(cli, monkeypatch):
@@ -281,8 +401,10 @@ async def test_malformed_output_discards_success(cli):
         await provider.complete(_MESSAGES, None, CompletionOptions(model="model"))
 
 
-async def test_timeout_cleans_workspace(cli, monkeypatch):
+async def test_timeout_cleans_workspace(cli, monkeypatch, tmp_path):
     provider, scenario, invocations = cli
+    log = tmp_path / "interactions.jsonl"
+    provider.set_interaction_log_path(log)
     scenario(sleep=True)
     monkeypatch.setenv("OSOJI_LLM_TIMEOUT", "2")
     start = time.monotonic()
@@ -291,6 +413,10 @@ async def test_timeout_cleans_workspace(cli, monkeypatch):
     assert time.monotonic() - start < 30
     call, = invocations()
     assert not Path(call["cwd"]).parent.exists()
+    entry = json.loads(log.read_text(encoding="utf-8"))
+    assert entry["error"] == {
+        "type": "TimeoutError", "message": "codex CLI attempt failed", "timeout_seconds": 2,
+    }
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows batch shim argument handling")

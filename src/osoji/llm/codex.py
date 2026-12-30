@@ -102,21 +102,29 @@ class CodexProvider(CLIProvider):
 
     def __init__(self) -> None:
         self._binary = resolve_cli("codex", "OSOJI_CODEX_PATH")
+        super().__init__()
+
+    def _effective_system(self, system: str | None) -> str:
+        return system or "Answer the user's request using only the supplied text."
 
     @property
     def name(self) -> str:
         return "codex"
 
+    def _map_model(self, model: str) -> str:
+        return strip_provider_prefix(self.name, model)
+
     async def _execute_and_parse(
         self, prompt: str, system: str | None, options: CompletionOptions,
         forced_tool: ToolDefinition | None,
     ) -> CompletionResult:
-        model = strip_provider_prefix(self.name, options.model)
+        model = self._map_model(options.model)
         timeout = cli_timeout()
         with isolated_workspace(self.name) as (job, workspace):
             instructions = job / "instructions.txt"
-            instructions.write_text(system or "Answer the user's request using only the supplied text.",
-                                    encoding="utf-8", newline="\n")
+            instructions.write_text(
+                self._effective_system(system), encoding="utf-8", newline="\n",
+            )
             last = job / "last.txt"
             args = [
                 self._binary, "exec", "--ignore-user-config", "--ignore-rules",
